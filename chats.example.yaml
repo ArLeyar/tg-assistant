@@ -1,0 +1,32 @@
+# Chats under monitoring. One process serves all of them: telethon's sqlite session
+# lock forbids a second client, so "one process per chat" is impossible by design.
+#
+# ONLY the chats listed here are read. Every other dialog on the account is left
+# untouched: explicit opt-in, not a filter on top of "read everything".
+#
+# Find a chat id: uv run python3 poller.py --list-dialogs
+#
+# alias             - short name [a-z0-9_-]; addresses the outbox and names the log.
+#                     The cursor is keyed by id, not alias: renaming keeps the position.
+# id                - chat id (telethon resolves supergroups itself, no -100 prefix)
+# bootstrap         - where the FIRST run starts: head (only new) | <id> | all.
+#                     Set a concrete id below to pull in unread history from that point.
+# transcribe_prompt - domain vocabulary for voice transcription; noticeably fixes terms.
+
+chats:
+  - alias: work
+    id: 1234567890
+    name: Work chat
+    bootstrap: head
+    transcribe_prompt: CRM, deal, pipeline, webhook, integration
+
+  - alias: project
+    id: 2345678901
+    name: Project chat
+    bootstrap: 12345
+    transcribe_prompt: website, landing, form, mockup
+
+  - alias: client
+    id: 3456789012
+    name: Client chat
+    bootstrap: all

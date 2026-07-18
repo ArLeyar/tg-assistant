@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Poller supervisor template. install.py fills the __PLACEHOLDERS__ and writes the
+  result to ~/Library/LaunchAgents/__LABEL__.plist, then loads it.
+
+  Manage:
+      launchctl list | grep tg-hub          status (PID and last exit code)
+      launchctl stop __LABEL__               stop (KeepAlive brings it back!)
+      launchctl unload ~/Library/LaunchAgents/__LABEL__.plist   really disable it
+
+  NOTE: while the agent is loaded, `pkill -f poller.py` does NOT stop monitoring:
+  launchd restarts the process after ThrottleInterval. To actually stop the poller
+  (e.g. for --list-dialogs, which needs the session lock), use `launchctl unload`.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>__LABEL__</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__UV_PATH__</string>
+        <string>run</string>
+        <string>python3</string>
+        <string>poller.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__WORKDIR__</string>
+
+    <!-- Start at login and survive reboot. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Bring it back on any exit, including exit(1) from the watchdog: it dies loudly
+         on purpose because a hung telethon connection only heals with a restart. -->
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Pause between restarts. Guards against a tight loop if the poller dies right at
+         startup (bad config, revoked session). -->
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>__WORKDIR__/var/poller.out</string>
+    <key>StandardErrorPath</key>
+    <string>__WORKDIR__/var/poller.out</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- launchd hands over a bare PATH: uv must find itself and python. -->
+        <key>PATH</key>
+        <string>__PATH__</string>
+    </dict>
+</dict>
+</plist>

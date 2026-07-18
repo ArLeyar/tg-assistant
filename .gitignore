@@ -1,0 +1,26 @@
+# Keys and sessions. A telethon session = full account access with no password and no
+# 2FA. Its proper home is ~/.tg-session/ outside any repo; this is the second line.
+.env
+*.session
+*.session-journal
+
+# Poller runtime: wake-up logs, cursors, downloaded media, the send queue.
+logs/
+outbox/
+media_*
+last_id*.txt
+*_errors.log
+
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+
+# Poller runtime dir: wake-up logs, cursors, media, the send queue.
+var/
+
+# Real config: contains chat ids and names. Template is chats.example.yaml
+chats.yaml
+
+# Generated launchd plist (built from launchd/com.tg-hub.plist.tmpl by install.py)
+com.tg-hub.plist
