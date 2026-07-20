@@ -1,10 +1,20 @@
 # tg-assistant
 
 A local Telegram monitoring hub for AI agents. One background process (the **poller**)
-owns a single telethon userbot session and turns your chats into plain files: one
-append-only log per chat, plus a file-based **outbox** for sending replies. An AI agent
-(Claude Code or similar) subscribes to a chat by tailing its log, and replies by dropping
-a JSON file into the outbox. No server, runs on your Mac.
+talks to Telegram and turns your chats into plain files: one append-only log per chat,
+plus a file-based **outbox** for sending replies. An AI agent (Claude Code or similar)
+subscribes to a chat by tailing its log, and replies by dropping a JSON file into the
+outbox. No server, runs on your Mac.
+
+Two modes:
+
+| | **bot** (easiest) | **userbot** |
+|---|---|---|
+| Identity | a @BotFather bot | your personal account |
+| Setup secrets | one token | api_id + api_hash + phone login |
+| History | none (new messages only) | full, any chat |
+| Replies appear from | the bot | you |
+| Install guide | [INSTALL-bot.md](INSTALL-bot.md) | [INSTALL.md](INSTALL.md) |
 
 ## Why one process
 

@@ -34,7 +34,7 @@ PLIST_OUT = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 SKILL_SRC = REPO / "skills" / "tg"
 SKILL_DST = Path.home() / ".claude" / "skills" / "tg"
 
-BASE_KEYS = ("TG_API_ID", "TG_API_HASH", "TG_SESSION_PATH")
+USERBOT_KEYS = ("TG_API_ID", "TG_API_HASH", "TG_SESSION_PATH")  # bot mode needs none of these
 
 
 def say(msg: str) -> None:
@@ -80,8 +80,8 @@ def ensure_env() -> dict[str, str]:
         # Default the session path into the shared session dir.
         tmpl = tmpl.replace("SESSION_DIR", str(SESSION_DIR))
         ENV.write_text(tmpl)
-        os.chmod(ENV, 0o600)
-        say(f"created {ENV} from template; fill TG_API_ID / TG_API_HASH / TG_PHONE")
+        say(f"created {ENV} from template")
+    os.chmod(ENV, 0o600)  # re-assert on every run: a restore/copy may have loosened it
     env = read_env()
     return env
 
@@ -91,31 +91,41 @@ def env_mode(env: dict[str, str]) -> str:
 
 
 def env_ready(env: dict[str, str]) -> bool:
-    if not all(env.get(k) for k in BASE_KEYS):
-        return False
     if env_mode(env) == "bot":
-        return bool(env.get("TG_BOT_TOKEN"))
-    return bool(env.get("TG_PHONE")) and not env["TG_PHONE"].startswith("+10000000000")
+        return bool(env.get("TG_BOT_TOKEN"))  # Bot API: the token is the whole setup
+    return (all(env.get(k) for k in USERBOT_KEYS)
+            and bool(env.get("TG_PHONE")) and not env["TG_PHONE"].startswith("+10000000000"))
 
 
 def ensure_chats() -> bool:
+    """True only when chats.yaml holds REAL content. Existence is not enough: after
+    the first pass the file exists as an untouched template copy, and treating that
+    as configured would print an unqualified DONE while fake ids match nothing and
+    errors.log stays deceptively quiet."""
     dst = REPO / "chats.yaml"
-    if dst.exists():
-        return True
-    shutil.copy(REPO / "chats.example.yaml", dst)
-    say("created chats.yaml from example; edit the chat ids before real use")
-    return False
+    example = (REPO / "chats.example.yaml").read_text()
+    if not dst.exists():
+        dst.write_text(example)
+        say("created chats.yaml from example; edit the chat ids before real use")
+        return False
+    return dst.read_text() != example
 
 
 def link_skill() -> None:
-    SKILL_DST.parent.mkdir(parents=True, exist_ok=True)
-    if SKILL_DST.is_symlink() or SKILL_DST.exists():
-        if SKILL_DST.resolve() == SKILL_SRC.resolve():
-            return
-        say(f"note: {SKILL_DST} exists and points elsewhere; leaving it alone")
+    """Install the skill as a COPY with the real repo path substituted.
+
+    The skill text references the hub by path; the recipient may have cloned
+    anywhere (Downloads, Desktop). A symlink would keep the placeholder path and
+    every command in the skill would point at a directory that does not exist.
+    """
+    if SKILL_DST.is_symlink() or (SKILL_DST.exists() and not (SKILL_DST / ".installed-by-tg-assistant").exists()):
+        say(f"note: {SKILL_DST} exists and is not ours; leaving it alone")
         return
-    SKILL_DST.symlink_to(SKILL_SRC, target_is_directory=True)
-    say(f"linked skill {SKILL_DST} -> {SKILL_SRC}")
+    SKILL_DST.mkdir(parents=True, exist_ok=True)
+    body = (SKILL_SRC / "SKILL.md").read_text().replace("~/projects/tg-assistant", str(REPO))
+    (SKILL_DST / "SKILL.md").write_text(body)
+    (SKILL_DST / ".installed-by-tg-assistant").touch()
+    say(f"installed skill {SKILL_DST} (hub path: {REPO})")
 
 
 def gen_and_load_plist(uv: str) -> None:
@@ -157,22 +167,29 @@ def main() -> None:
         session = Path(env["TG_SESSION_PATH"] + ".session") if env.get("TG_SESSION_PATH") else None
         session_ok = bool(session and session.exists())
 
-    if creds_ok and session_ok and chats_ok:
+    # Bot mode starts even with the template chats.yaml: the id-discovery flow NEEDS a
+    # running service (send a message in the chat -> its id lands in var/errors.log).
+    if creds_ok and session_ok and (chats_ok or m == "bot"):
         gen_and_load_plist(uv)
         say(f"DONE. The poller is running under launchd (mode={m}).")
+        if not chats_ok:
+            say("Next: send a message in the target chat, read its id from var/errors.log, "
+                "put it into chats.yaml, then restart: pkill -f poller.py")
         return
 
     say("SETUP NOT COMPLETE. Remaining steps:")
     if not creds_ok:
-        keys = "TG_API_ID, TG_API_HASH, TG_BOT_TOKEN" if m == "bot" else "TG_API_ID, TG_API_HASH, TG_PHONE"
-        say(f"  - fill {ENV}: {keys}")
         if m == "bot":
-            say("    (API id/hash from https://my.telegram.org; bot token from @BotFather)")
+            say(f"  - fill {ENV}: TG_BOT_TOKEN (from @BotFather; that's the only secret needed)")
+        else:
+            say(f"  - fill {ENV}: TG_API_ID, TG_API_HASH, TG_PHONE (from https://my.telegram.org)")
     if not session_ok:
         say("  - log in once (needs the SMS code, a human must run this):")
         say(f"      cd {REPO} && uv run python3 login.py")
-    if not chats_ok:
-        hint = ("get the id from @userinfobot or the log after the bot joins"
+    # Chats hint only once credentials are in: before that, mentioning a service that
+    # cannot start yet just gives an agent a premature instruction to act on.
+    if not chats_ok and creds_ok:
+        hint = ("start the service, send a message in the chat, then read the id from var/errors.log"
                 if m == "bot" else "find them: uv run python3 poller.py --list-dialogs")
         say(f"  - edit {REPO / 'chats.yaml'} with real chat ids ({hint})")
     say("Then re-run: python3 install.py")

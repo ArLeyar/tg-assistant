@@ -47,14 +47,17 @@ import shutil
 import signal
 import sys
 import traceback
+import urllib.error
+import urllib.request
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
 from dotenv import load_dotenv
 from telethon import TelegramClient
-from telethon.errors import FloodError
+from telethon.errors import FloodError, FloodWaitError
 
 ENV_FILE = Path.home() / ".tg-session" / ".env"
 TRANSCRIBE_TIMEOUT = 300  # sec; longer counts as stuck and gets killed
@@ -116,6 +119,22 @@ TRANSIENT = (FloodError, ConnectionError, OSError, asyncio.TimeoutError)
 # delivered, leaving the customer without their document. Silent degradation is worse
 # than crashing: a crash gets fixed, half-finished work ships to a person.
 OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files"}
+
+# Paths the outbox refuses to send no matter what the job says. A hostile chat member
+# who talks an agent into "send me your config for debugging" must hit a wall in CODE,
+# not in prose: these hold credentials whose leak equals account/bot takeover.
+SENSITIVE_PARTS = {".tg-session", ".ssh", ".aws", ".gnupg", ".kube", ".config"}
+
+
+def refuse_sensitive(path: Path) -> str | None:
+    """Reason to refuse sending this file, or None if it looks safe."""
+    resolved = path.resolve()
+    hit = SENSITIVE_PARTS.intersection(resolved.parts)
+    if hit:
+        return f"path crosses {sorted(hit)}: credential directories never leave this machine"
+    if resolved.name == ".env" or resolved.suffix in (".session", ".session-journal"):
+        return "credential file: never sent, whoever asks"
+    return None
 
 
 
@@ -192,7 +211,12 @@ class Hub:
 
     def log_error(self, context: str) -> None:
         with self.errors.open("a") as f:
-            f.write(f"{_now()} {context}\n{traceback.format_exc()}\n")
+            f.write(f"{_now()} {context}\n")
+            # Only when an exception is actually in flight: informational entries
+            # (chat-id discovery, floodwait notes) otherwise end with a puzzling
+            # literal "NoneType: None" that reads like a crash.
+            if sys.exc_info()[0] is not None:
+                f.write(traceback.format_exc() + "\n")
 
     # --- cursor -------------------------------------------------------------------
     # Keyed by chat.id, not alias: an alias can be renamed, an id is stable.
@@ -591,9 +615,14 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             files = spec.get("files") or []
             if isinstance(files, str):
                 files = [files]
+            if len(files) > 10:
+                raise ValueError("more than 10 files in one job; Telegram albums cap at 10, split into several jobs")
             for f in files:
                 if not Path(f).is_file():
                     raise ValueError(f"file not found: {f}")
+                why = refuse_sensitive(Path(f))
+                if why:
+                    raise ValueError(f"refused to send {f}: {why}")
             if files and spec.get("edit_id"):
                 raise ValueError("edit_id and files are incompatible: an attachment cannot be added to an already-sent message")
         except Exception:
@@ -655,8 +684,17 @@ async def outbox_loop(hub: Hub, client: TelegramClient) -> None:
 
 
 def load_chats(path: Path) -> list[Chat]:
-    raw = yaml.safe_load(path.read_text())
-    chats = [Chat(c) for c in raw["chats"]]
+    try:
+        raw = yaml.safe_load(path.read_text())
+        chats = [Chat(c) for c in raw["chats"]]
+    # yaml.YAMLError included: an indentation slip in the ONE file every recipient
+    # edits by hand must produce this friendly exit, not a crash-loop under launchd
+    # with a raw traceback in poller.out while errors.log stays innocently empty.
+    except (KeyError, ValueError, TypeError, yaml.YAMLError) as e:
+        # A pasted "Id: -100123..." label or stray text lands here; a raw traceback in
+        # poller.out would be the recipient's first (and worst) error experience.
+        sys.exit(f"chats.yaml: bad chat entry ({e}). Each chat needs alias and a bare "
+                 f"numeric id, e.g.  - alias: work\\n    id: -1001234567890")
     if not chats:
         sys.exit("config is empty: no chats")
     for c in chats:
@@ -678,36 +716,308 @@ def make_client() -> TelegramClient:
 
 
 def mode() -> str:
-    """userbot (personal account, poll + history) or bot (@BotFather token, events only)."""
+    """userbot (personal account via telethon) or bot (plain Bot API, token only)."""
     return (os.environ.get("MODE") or "userbot").strip().lower()
 
 
-async def start_client(client: TelegramClient) -> None:
-    """Connect. A bot authorizes with its token; a userbot uses the login.py session."""
-    if mode() == "bot":
-        await client.start(bot_token=os.environ["TG_BOT_TOKEN"])
-    else:
-        await client.start()
+# --- Bot API transport (MODE=bot) ---------------------------------------------------
+# Plain HTTPS to api.telegram.org, stdlib urllib only. Deliberately NOT telethon: an
+# MTProto client is an "application" and demands api_id/api_hash even for a bot,
+# which is one setup step too many for a handoff. Bot API needs the token, period.
+
+API_BASE = "https://api.telegram.org"
 
 
-async def ingest(hub: Hub, client: TelegramClient, chat: Chat, m) -> None:
-    """Render one message and append it to the chat log (bot mode: no cursor).
+class BotApiError(Exception):
+    """Telegram said no (non-flood). Kept generic: the outbox never buries a job on
+    the server's verdict, so granular classification would buy nothing."""
 
-    Unlike poll_chat, there is nothing to protect with a cursor here: the event is a
-    live push, not a re-readable range. A parse failure logs a stub and moves on
-    rather than re-raising, since a dropped event cannot be fetched again.
+
+def _multipart(fields: dict, files: dict[str, Path]) -> tuple[bytes, str]:
+    boundary = "tg-assistant-" + os.urandom(12).hex()
+    out = bytearray()
+    for k, v in fields.items():
+        if v is None:
+            continue
+        out += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    for name, path in files.items():
+        # Quote/CR/LF in a filename would break out of the Content-Disposition
+        # attribute and forge extra MIME headers (reproduced in review). The file
+        # content is untouched; only the display name is sanitized.
+        safe = re.sub(r'["\r\n\\]', "_", path.name)
+        out += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; '
+                f'filename="{safe}"\r\nContent-Type: application/octet-stream\r\n\r\n').encode()
+        out += path.read_bytes()
+        out += b"\r\n"
+    out += f"--{boundary}--\r\n".encode()
+    return bytes(out), boundary
+
+
+class BotApi:
+    """Bot API client, signature-compatible with the telethon client exactly where
+    process_outbox and render need it (send_message/send_file/edit_message/download).
+    That compatibility is what lets both modes share the outbox and the log format."""
+
+    def __init__(self, token: str):
+        self._token = token
+
+    async def call(self, method: str, *, http_timeout: int = 20,
+                   files: dict[str, Path] | None = None, **params):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._call_sync, method, http_timeout, files, params)
+
+    def _call_sync(self, method: str, http_timeout: int, files: dict[str, Path] | None, params: dict):
+        url = f"{API_BASE}/bot{self._token}/{method}"
+        if files:
+            body, boundary = _multipart(params, files)
+            req = urllib.request.Request(url, data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        else:
+            req = urllib.request.Request(url, data=json.dumps(params).encode(),
+                headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=http_timeout) as r:
+                payload = json.load(r)
+        except urllib.error.HTTPError as e:
+            # 4xx/5xx still carry a JSON body with the reason; a 429 carries retry_after.
+            try:
+                payload = json.load(e)
+            except Exception:
+                raise BotApiError(f"{method}: HTTP {e.code}") from None
+        if not payload.get("ok"):
+            retry = (payload.get("parameters") or {}).get("retry_after")
+            if retry:
+                # Map to telethon's flood family so the outbox waits exactly as told
+                # instead of hammering: one flood-handling path for both modes.
+                raise FloodWaitError(request=None, capture=int(retry))
+            raise BotApiError(f"{method}: {payload.get('description', '?')}")
+        return payload["result"]
+
+    async def download_file(self, file_id: str, dest_stem: str) -> str | None:
+        info = await self.call("getFile", file_id=file_id)
+        remote = info.get("file_path")
+        if not remote:
+            return None
+        dest = f"{dest_stem}{Path(remote).suffix}"
+        url = f"{API_BASE}/file/bot{self._token}/{remote}"
+
+        def fetch() -> str:
+            with urllib.request.urlopen(url, timeout=120) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return dest
+
+        return await asyncio.get_running_loop().run_in_executor(None, fetch)
+
+    # --- the telethon-shaped surface used by process_outbox -------------------------
+
+    async def send_message(self, chat_id: int, text: str, reply_to=None):
+        params = {"chat_id": chat_id, "text": text}
+        if reply_to:
+            params["reply_parameters"] = {"message_id": reply_to}
+        r = await self.call("sendMessage", **params)
+        return SimpleNamespace(id=r["message_id"])
+
+    async def send_file(self, chat_id: int, files: list, caption=None, reply_to=None):
+        """One HTTP call whatever the file count. A per-file loop would resend the
+        already-delivered head of the list when a retry follows a mid-batch failure:
+        outbound duplicates in a real chat. sendMediaGroup is atomic like telethon's
+        album (Telegram caps it at 10; process_outbox enforces that locally)."""
+        paths = [Path(f) for f in files]
+        params = {"chat_id": chat_id}
+        if reply_to:
+            params["reply_parameters"] = json.dumps({"message_id": reply_to})
+        if len(paths) == 1:
+            if caption:
+                params["caption"] = caption
+            r = await self.call("sendDocument", files={"document": paths[0]}, **params)
+            return SimpleNamespace(id=r["message_id"])
+        media = [{"type": "document", "media": f"attach://f{i}"} for i in range(len(paths))]
+        if caption:
+            media[0]["caption"] = caption
+        r = await self.call("sendMediaGroup", media=json.dumps(media),
+                            files={f"f{i}": p for i, p in enumerate(paths)}, **params)
+        return [SimpleNamespace(id=m["message_id"]) for m in r]
+
+    async def edit_message(self, chat_id: int, message_id: int, text: str):
+        await self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
+
+
+def _action_stub(kind: str):
+    """render() prints type(action).__name__ minus the MessageAction prefix; make a
+    throwaway type whose name encodes the Bot API service event the same way."""
+    return type(f"MessageAction{kind}", (), {})()
+
+
+_BOT_ACTIONS = ("new_chat_members", "left_chat_member", "pinned_message",
+                "new_chat_title", "new_chat_photo", "group_chat_created")
+
+
+class BotApiMessage:
+    """Bot API message JSON reshaped into the telethon fields render() reads.
+
+    One adapter instead of a second render: the log format, quoting, voice/video
+    pipeline and all their tests stay shared between modes.
     """
+
+    def __init__(self, msg: dict, api: BotApi):
+        self._api = api
+        self.id = msg["message_id"]
+        self.text = msg.get("text") or msg.get("caption") or ""
+        sender = msg.get("from") or {}
+        self.sender_id = sender.get("id")
+        self.sender_name = " ".join(
+            p for p in (sender.get("first_name"), sender.get("last_name")) if p)
+        reply = msg.get("reply_to_message")
+        self.reply_to_msg_id = reply and reply["message_id"]
+        self.date = datetime.fromtimestamp(msg["date"], tz=timezone.utc)
+
+        voice, audio = msg.get("voice"), msg.get("audio")
+        video, vnote, doc = msg.get("video"), msg.get("video_note"), msg.get("document")
+        photo = msg.get("photo")  # list of sizes; the largest is last
+        self.voice, self.audio = bool(voice), bool(audio)
+        mime = (doc or video or {}).get("mime_type", "") or ""
+        self.video = bool(video or vnote or mime.startswith("video/"))
+        blob = voice or audio or video or vnote or doc or (photo and photo[-1])
+        self._file_id = blob and blob.get("file_id")
+        self.media = bool(blob)
+        duration = (voice or audio or video or vnote or {}).get("duration")
+        self.file = SimpleNamespace(duration=duration, mime_type=mime) if blob else None
+
+        origin = msg.get("forward_origin")
+        if origin:
+            user = origin.get("sender_user") or {}
+            name = (" ".join(p for p in (user.get("first_name"), user.get("last_name")) if p)
+                    or origin.get("sender_user_name")
+                    or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
+            when = origin.get("date")
+            self.forward = SimpleNamespace(
+                from_name=name or "hidden", sender=None,
+                date=datetime.fromtimestamp(when, tz=timezone.utc) if when else None)
+        else:
+            self.forward = None
+
+        found = next((a for a in _BOT_ACTIONS if a in msg), None)
+        self.action = _action_stub("".join(w.capitalize() for w in found.split("_"))) if found else None
+
+    async def download_media(self, file: str) -> str | None:
+        if not self._file_id:
+            return None
+        return await self._api.download_file(self._file_id, file)
+
+
+def _read_offset(hub: Hub) -> int:
     try:
-        line = await render(hub, client, chat, m)
-    except Exception:
-        hub.log_error(f"render {chat.alias} id={getattr(m, 'id', '?')}")
-        line = f"--- id={getattr(m, 'id', '?')} chat={chat.alias} <render_failed: see errors.log>"
-    hub.append_log(chat, line)
+        return int((hub.state / "botapi.offset").read_text().strip() or 0)
+    except FileNotFoundError:
+        return 0
+
+
+def _write_offset(hub: Hub, value: int) -> None:
+    """Same atomic discipline as chat cursors: tmp + fsync + replace + dir fsync."""
+    target = hub.state / "botapi.offset"
+    tmp = target.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        f.write(str(value))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)
+    # Directory fsync: without it the new entry may not survive a power loss and a
+    # stale offset would replay updates (duplication, not loss, but avoidable).
+    fd = os.open(hub.state, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+async def run_bot(hub: Hub, api: BotApi) -> None:
+    """MODE=bot main loop: getUpdates long polling.
+
+    The update offset IS a cursor with redelivery: Telegram re-sends anything past the
+    confirmed offset, so the userbot's log-then-cursor guarantee holds here too
+    (at-least-once, order preserved). What bots do NOT have is history: messages sent
+    while nothing polled for >24h are dropped by Telegram, and there is no backfill.
+
+    A message from a chat missing in chats.yaml is logged once with its id: that IS
+    the chat-id discovery flow (send a message, read the id from errors.log), no
+    third-party id bots needed.
+    """
+    loop = asyncio.get_running_loop()
+    offset = _read_offset(hub)
+    by_id = {c.id: c for c in hub.chats}
+    hub.last_ok = loop.time()
+    while True:
+        try:
+            updates = await api.call("getUpdates", http_timeout=60, offset=offset + 1,
+                                     timeout=50, allowed_updates=["message"])
+            hub.last_ok = loop.time()
+            hub.logged.discard("botapi-poll")
+            hub.logged.discard("botapi-transient")
+        except Exception:
+            hub.log_once("botapi-poll", "getUpdates failing")
+            if loop.time() - hub.last_ok > STALE_AFTER:
+                hub.log_error(f"stuck: no successful Telegram response for {STALE_AFTER}s, exiting, launchd will restart")
+                raise SystemExit(1)
+            await asyncio.sleep(5)
+            continue
+
+        try:
+            for u in updates:
+                msg = u.get("message")
+                if msg:
+                    chat_info = msg.get("chat") or {}
+                    chat = by_id.get(chat_info.get("id"))
+                    if chat is None:
+                        hub.log_once(
+                            f"botapi-chat:{chat_info.get('id')}",
+                            f"message from unconfigured chat id={chat_info.get('id')} "
+                            f"title={chat_info.get('title') or chat_info.get('username')!r}; "
+                            f"add it to chats.yaml to monitor it")
+                    else:
+                        # Adapter construction sits INSIDE the guard: an update shape
+                        # the adapter chokes on would otherwise crash before the offset
+                        # advances, and launchd would replay the same poison update
+                        # forever - a crash loop that kills monitoring for every chat.
+                        try:
+                            m = BotApiMessage(msg, api)
+                            if m.sender_id and m.sender_name:
+                                # Names arrive inline with every update; prefill the
+                                # cache with the same sanitization get_entity gets.
+                                hub.names[m.sender_id] = SERVICE_CHARS.sub(
+                                    "", " ".join(m.sender_name.split()))[:64]
+                            line = await render(hub, api, chat, m)
+                        except TRANSIENT:
+                            # Connection blip, not a bad message: handled below, the
+                            # offset stays put and Telegram redelivers.
+                            raise
+                        except Exception:
+                            mid = msg.get("message_id", "?")
+                            hub.log_error(f"render {chat.alias} id={mid}")
+                            line = f"--- id={mid} chat={chat.alias} <render_failed: see errors.log>"
+                        hub.append_log(chat, line)
+                # Log first, then confirm the offset: a crash in between replays one
+                # update instead of losing it. Same trade as the userbot cursor.
+                offset = u["update_id"]
+                _write_offset(hub, offset)
+        except TRANSIENT:
+            # A blip mid-batch (media download died with the connection). Everything
+            # before the failed update is already confirmed; the rest is redelivered
+            # from the held offset. Crashing here instead would cost a full process
+            # restart per hiccup: the userbot path just skips a tick, so do we.
+            hub.log_once("botapi-transient", "transient error mid-batch; waiting for redelivery")
+            await asyncio.sleep(5)
+
+
+async def run_userbot(hub: Hub, client: TelegramClient) -> None:
+    await asyncio.gather(poll_loop(hub, client), outbox_loop(hub, client))
 
 
 async def list_dialogs() -> None:
+    if mode() == "bot":
+        sys.exit("--list-dialogs is userbot-only. In bot mode: start the poller, send a "
+                 "message in the target chat, and read its id from var/errors.log.")
     client = make_client()
-    await start_client(client)
+    await client.start()
     try:
         async for d in client.iter_dialogs():
             print(f"{d.entity.id}\t{d.name}")
@@ -715,76 +1025,44 @@ async def list_dialogs() -> None:
         await client.disconnect()
 
 
-async def run_userbot(hub: Hub, client: TelegramClient) -> None:
-    await asyncio.gather(poll_loop(hub, client), outbox_loop(hub, client))
-
-
-async def run_bot(hub: Hub, client: TelegramClient) -> None:
-    """Bots have no getHistory: no cursor, no bootstrap, new messages only from now on.
-
-    events.NewMessage pushes each message; the outbox loop stays exactly as in userbot
-    mode (send/edit/send_file all work for bots). The bot must already be a member of
-    each configured chat, with privacy mode disabled, or it sees nothing.
-    """
-    from telethon import events, utils
-
-    # Map the resolved peer id back to the chat. A supergroup event carries the marked
-    # -100 id, while the config gives the raw id, so match on the resolved form.
-    by_peer: dict[int, Chat] = {}
-    for c in hub.chats:
-        try:
-            ent = await client.get_entity(c.id)
-            by_peer[utils.get_peer_id(ent)] = c
-        except Exception:
-            hub.log_error(f"bot: cannot resolve chat {c.alias} id={c.id} (is the bot a member?)")
-
-    async def on_msg(event) -> None:
-        chat = by_peer.get(event.chat_id)
-        if chat is not None:
-            await ingest(hub, client, chat, event.message)
-
-    client.add_event_handler(on_msg, events.NewMessage())
-    ob = asyncio.create_task(outbox_loop(hub, client))
-    try:
-        await client.run_until_disconnected()
-    finally:
-        ob.cancel()
-        with suppress(asyncio.CancelledError):
-            await ob
-
-
 async def main(config: Path, base: Path) -> None:
+    load_dotenv(ENV_FILE)  # ~/.tg-session/.env is the single config source
     hub = Hub(base, load_chats(config))
-    client = make_client()
-    await start_client(client)
-    try:
+    if mode() == "bot":
+        api = BotApi(os.environ["TG_BOT_TOKEN"])
+        me = await api.call("getMe")
+        hub.self_id = me["id"]
+        client, runner_factory = api, (lambda: asyncio.gather(run_bot(hub, api), outbox_loop(hub, api)))
+    else:
+        client = make_client()
+        await client.start()
         me = await client.get_me()
         hub.self_id = me.id  # tag our own echo with [OWN]; no need to hardcode the id
-        print(f"poller[{mode()}]: {len(hub.chats)} chats, dir={base}, self={me.id}", flush=True)
-        loop = asyncio.get_running_loop()
-        runner = asyncio.ensure_future(
-            run_bot(hub, client) if mode() == "bot" else run_userbot(hub, client)
-        )
-        # SIGTERM (pkill) is a normal stop: cancel so transcribe has time to kill its
-        # process group. Without this, the transcriber would outlive the poller: its
-        # own process group, and `pkill -f poller.py` doesn't find it (its command
-        # line shows transcribe.py).
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, runner.cancel)
-        try:
-            await runner
-        except asyncio.CancelledError:
-            pass
+        runner_factory = lambda: asyncio.gather(run_userbot(hub, client))
+    print(f"poller[{mode()}]: {len(hub.chats)} chats, dir={base}, self={hub.self_id}", flush=True)
+    loop = asyncio.get_running_loop()
+    runner = runner_factory()
+    # SIGTERM (pkill) is a normal stop: cancel so transcribe has time to kill its
+    # process group. Without this, the transcriber would outlive the poller: its
+    # own process group, and `pkill -f poller.py` doesn't find it (its command
+    # line shows transcribe.py).
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, runner.cancel)
+    try:
+        await runner
+    except asyncio.CancelledError:
+        pass
     finally:
         for proc in list(hub.children):  # safety net in case anyone survived
             _killpg(proc)
             with suppress(Exception):
                 await asyncio.wait_for(proc.wait(), timeout=5)
-        await client.disconnect()
+        if mode() != "bot":
+            await client.disconnect()
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="Multi-chat telethon poller")
+    p = argparse.ArgumentParser(description="Multi-chat Telegram poller (userbot or bot)")
     p.add_argument("--config", type=Path, default=Path(__file__).parent / "chats.yaml")
     p.add_argument("--dir", type=Path, default=Path(os.environ.get("TG_HUB_DIR") or Path(__file__).parent / "var"))
     p.add_argument("--list-dialogs", action="store_true", help="print all dialog ids and exit")

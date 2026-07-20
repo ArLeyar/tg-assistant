@@ -24,10 +24,14 @@ From the repo directory:
 python3 install.py
 ```
 
-This installs `uv` if missing (no sudo), installs dependencies, creates
-`~/.tg-session/.env` from the template, creates `chats.yaml` from the example, and links
-the `tg` skill into `~/.claude/skills/`. It will print "SETUP NOT COMPLETE" with the
-remaining steps: that is expected on the first run.
+If this fails with `xcrun: error: invalid active developer path`, run
+`xcode-select --install` first (fresh Macs lack Apple's command line tools).
+
+This installs `uv` if missing (no sudo, fetched from astral.sh via their official
+script), installs dependencies, creates `~/.tg-session/.env` from the template, creates
+`chats.yaml` from the example, and installs the `tg` skill into `~/.claude/skills/`
+with this repo's path baked in. It will print "SETUP NOT COMPLETE" with the remaining
+steps: that is expected on the first run.
 
 If it warns that `ffmpeg` is missing, that only disables video frame extraction. You can
 ignore it, or install it with `brew install ffmpeg` (needs Homebrew).
@@ -37,12 +41,15 @@ ignore it, or install it with `brew install ffmpeg` (needs Homebrew).
 Write the user's values into `~/.tg-session/.env`. Edit these three lines:
 
 ```
+MODE=userbot
 TG_API_ID=<the api_id>
 TG_API_HASH=<the api_hash>
 TG_PHONE=<the phone, e.g. +15551234567>
 ```
 
-Leave `TG_SESSION_PATH` as install.py set it. Do not commit this file anywhere.
+`MODE=userbot` is required: the template defaults to `MODE=bot`, and leaving it there
+blocks the whole userbot flow (login, `--list-dialogs`). Leave `TG_SESSION_PATH` as
+install.py set it. Do not commit this file anywhere.
 
 ## Step 3: log in (human step)
 

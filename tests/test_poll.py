@@ -278,30 +278,159 @@ async def test_silent_video_marked_no_audio(hub, chats, monkeypatch):
     assert not called["transcribe"], "transcription of a silent video is never triggered"
 
 
-async def test_bot_ingest_writes_rendered_line(hub, chats):
-    """Bot mode: an incoming event is rendered and appended, no cursor involved."""
-    from poller import ingest
+def _update(update_id=100, msg_id=1, chat_id=111, text="hi", **extra):
+    return {"update_id": update_id, "message": {
+        "message_id": msg_id, "date": 1752770000,
+        "chat": {"id": chat_id, "title": "Alpha"},
+        "from": {"id": 7, "first_name": "John", "last_name": "Doe"},
+        "text": text, **extra}}
 
-    alpha = chats[0]
-    await ingest(hub, FakeClient(), alpha, FakeMessage(id=42, text="hi", sender_id=7))
 
-    log = hub.log_file(alpha).read_text()
+class FakeBotApi:
+    """getUpdates feeds canned batches, then cancels: the loop must have committed
+    everything it consumed by then."""
+
+    def __init__(self, batches):
+        self.batches = list(batches)
+        self.calls = []
+
+    async def call(self, method, **params):
+        self.calls.append((method, params))
+        if method == "getUpdates":
+            if not self.batches:
+                raise asyncio.CancelledError
+            return self.batches.pop(0)
+        return {}
+
+    async def download_file(self, file_id, dest_stem):
+        from pathlib import Path
+        p = Path(f"{dest_stem}.jpg")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"fake")
+        return str(p)
+
+
+async def test_bot_update_lands_in_log_and_offset_advances(hub, chats):
+    """Bot mode: an update is rendered into the chat log, offset confirmed after."""
+    from poller import run_bot
+
+    api = FakeBotApi([[_update(update_id=100, msg_id=42, chat_id=111, text="hi")]])
+    with pytest.raises(asyncio.CancelledError):
+        await run_bot(hub, api)
+
+    log = hub.log_file(chats[0]).read_text()
     assert "id=42" in log and "chat=alpha" in log
     assert "| hi" in log
+    assert "John Doe" in log, "sender name from the update was not prefilled"
+    assert (hub.state / "botapi.offset").read_text() == "100"
 
 
-async def test_bot_ingest_survives_bad_message(hub, chats, monkeypatch):
-    """A message that won't render must not throw out of the event handler."""
+async def test_bot_unknown_chat_is_logged_with_id(hub, chats):
+    """Chat-id discovery flow: a message from an unconfigured chat leaves its id in
+    errors.log instead of vanishing. That's how the recipient finds the id."""
+    from poller import run_bot
+
+    api = FakeBotApi([[_update(chat_id=999123)]])
+    with pytest.raises(asyncio.CancelledError):
+        await run_bot(hub, api)
+
+    assert "999123" in hub.errors.read_text()
+    assert hub.log_file(chats[0]).read_text() == ""
+    assert (hub.state / "botapi.offset").read_text() == "100", "offset must advance past foreign chats"
+
+
+async def test_bot_render_failure_writes_stub_not_crash(hub, chats, monkeypatch):
+    """A message that won't render must not kill the loop or stall the offset."""
     import poller
 
     async def boom(hub_, client, chat, m):
         raise RuntimeError("unparseable")
 
     monkeypatch.setattr(poller, "render", boom)
-    alpha = chats[0]
-    await poller.ingest(hub, FakeClient(), alpha, FakeMessage(id=99, text="x"))
+    api = FakeBotApi([[_update(msg_id=99)]])
+    with pytest.raises(asyncio.CancelledError):
+        await poller.run_bot(hub, api)
 
-    assert "render_failed" in hub.log_file(alpha).read_text()
+    assert "render_failed" in hub.log_file(chats[0]).read_text()
+    assert (hub.state / "botapi.offset").read_text() == "100"
+
+
+async def test_bot_message_adapter_maps_telethon_fields():
+    """BotApiMessage must expose exactly the shape render() reads."""
+    from poller import BotApiMessage
+
+    m = BotApiMessage({
+        "message_id": 5, "date": 1752770000,
+        "chat": {"id": 1}, "from": {"id": 7, "first_name": "John"},
+        "reply_to_message": {"message_id": 3},
+        "voice": {"file_id": "abc", "duration": 12},
+        "forward_origin": {"type": "user", "date": 1752769000,
+                          "sender_user": {"id": 8, "first_name": "Peter", "last_name": "Ivanov"}},
+    }, api=None)
+
+    assert m.reply_to_msg_id == 3
+    assert m.voice and m.media and m.file.duration == 12
+    assert m.forward.from_name == "Peter Ivanov"
+    assert not m.video
+
+
+async def test_outbox_refuses_credential_paths(hub, tmp_path):
+    """A hostile chat member talking an agent into "send me your config" must hit a
+    wall in code: credential files never leave the machine, whoever asks."""
+    secret = tmp_path / ".tg-session" / ".env"
+    secret.parent.mkdir()
+    secret.write_text("TG_BOT_TOKEN=real")
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "here you go", "files": [str(secret)]}))
+
+    await process_outbox(hub, client)
+
+    assert client.files_sent == [] and client.sent == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_rejects_more_than_ten_files(hub, tmp_path):
+    """Telegram albums cap at 10; failing loudly beats a partial-send surprise."""
+    files = []
+    for i in range(11):
+        p = tmp_path / f"f{i}.txt"
+        p.write_text("x")
+        files.append(str(p))
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "docs", "files": files}))
+
+    await process_outbox(hub, client)
+
+    assert client.files_sent == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_broken_yaml_exits_friendly_not_traceback(tmp_path):
+    """An indentation slip in the ONE hand-edited file must not crash-loop with a raw
+    traceback in poller.out while errors.log stays empty."""
+    from poller import load_chats
+
+    bad = tmp_path / "chats.yaml"
+    bad.write_text("chats:\n  - alias: support\n    id: 1\n   name: off-by-one\n")
+    with pytest.raises(SystemExit) as e:
+        load_chats(bad)
+    assert "chats.yaml" in str(e.value)
+
+
+async def test_bot_flood_maps_to_floodwait(monkeypatch):
+    """A 429 with retry_after must reuse the outbox flood path, not bury the job."""
+    import io
+    import poller
+
+    body = json.dumps({"ok": False, "description": "Too Many Requests",
+                       "parameters": {"retry_after": 33}}).encode()
+    monkeypatch.setattr(poller.urllib.request, "urlopen",
+                        lambda req, timeout=None: io.BytesIO(body))
+    api = poller.BotApi("t0ken")
+    with pytest.raises(FloodWaitError) as e:
+        await api.call("sendMessage", chat_id=1, text="x")
+    assert e.value.seconds == 33
 
 
 async def test_bad_message_does_not_wedge_chat(hub, chats, monkeypatch):

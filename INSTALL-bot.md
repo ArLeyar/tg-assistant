@@ -1,33 +1,22 @@
-# Install tg-assistant in bot mode (send this to the user)
+# Install tg-assistant in bot mode (send this file to the recipient)
 
-This is the easy path: a Telegram **bot** monitors a chat. No personal account, no
-phone login. The bot only sees messages sent **after** it joins, and only in chats it
-is a member of. macOS only.
+The easy path: a Telegram **bot** monitors your chat. One secret (the bot token), no
+personal account, no phone login. The bot sees only messages sent **after** it joins,
+and only in chats it is a member of. macOS only.
 
 Give this whole file to your AI agent (Claude Code) and let it run the steps, or follow
-them yourself.
+them yourself. Only step 1 happens in Telegram; everything else is the agent's job.
 
-## 1. Create the bot (2 minutes, in Telegram)
+## 1. Create the bot (2 minutes, in Telegram, human does this)
 
 1. Open a chat with **@BotFather**.
-2. Send `/newbot`, pick a name and a username. BotFather replies with a **token** that
-   looks like `123456789:AAExxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`. Keep it.
-3. Send `/setprivacy` to @BotFather, choose your bot, and select **Disable**. This is
-   required: with privacy on, the bot cannot see normal group messages.
+2. Send `/newbot`, pick a name and a username. BotFather replies with a **token** like
+   `123456789:AAExxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`. Keep it.
+3. Send `/setprivacy` to @BotFather, choose your bot, select **Disable**. Required:
+   with privacy on, the bot cannot see normal group messages.
+4. Add the bot to the group you want monitored (group members -> add by `@username`).
 
-## 2. Get API credentials (2 minutes)
-
-telethon needs an app id even for a bot:
-
-1. Open <https://my.telegram.org>, log in, go to **API development tools**.
-2. Create an app (any name). Copy **api_id** and **api_hash**.
-
-## 3. Add the bot to the chat
-
-Add your new bot to the group you want monitored. In a group, open members, add the bot
-by its `@username`. (The bot cannot read messages from before it joined.)
-
-## 4. Install
+## 2. First install pass
 
 In the repo directory:
 
@@ -35,62 +24,84 @@ In the repo directory:
 python3 install.py
 ```
 
-It installs `uv` and dependencies, and creates `~/.tg-session/.env`. It will say
-"SETUP NOT COMPLETE": that is expected.
+If this fails with `xcrun: error: invalid active developer path`, the Mac has never
+had Apple's command line tools: run `xcode-select --install`, click Install in the
+dialog, then retry.
 
-## 5. Fill in the config
+The script installs `uv` (fetched from astral.sh via their official install script, no
+sudo) and dependencies, creates `~/.tg-session/.env` from the template, and installs
+the `tg` skill into `~/.claude/skills/` with this repo's actual path baked in. It
+prints "SETUP NOT COMPLETE" asking for the token: expected.
 
-Edit `~/.tg-session/.env`:
+An `ffmpeg` warning only disables video frame extraction; ignore it or
+`brew install ffmpeg`.
+
+## 3. Put in the token
+
+Edit `~/.tg-session/.env`: make sure `MODE=bot` and paste the token:
 
 ```
 MODE=bot
-TG_API_ID=<api_id>
-TG_API_HASH=<api_hash>
 TG_BOT_TOKEN=<the BotFather token>
 ```
 
-Then find the chat id. Add **@userinfobot** to the group (or forward a group message to
-it) and it will tell you the group's id. Put it in `chats.yaml`:
+That is the entire configuration. No other credentials exist in bot mode.
 
-```yaml
-chats:
-  - alias: support
-    id: <the chat id>
-    name: Support chat
-```
-
-(Alias is a short `[a-z0-9_-]` name used for the log file and for replies.)
-
-## 6. Start it
+## 4. Start and find the chat id
 
 ```bash
 python3 install.py
 ```
 
-Now that the token and chat are set, this generates the launchd service and starts it.
-It should print `DONE. The poller is running under launchd (mode=bot)`.
-
-## Verify
+This starts the service under launchd (`DONE ... mode=bot`). Now send any message in
+the monitored group, then:
 
 ```bash
-launchctl list | grep tg-hub        # PID and last exit code
-tail -f var/logs/support.log        # new messages appear here
+tail var/errors.log
 ```
 
-Send a message in the group. Within a few seconds a line should appear in the log.
+You will see `message from unconfigured chat id=-100... title='...'; add it to
+chats.yaml`. Copy that id into `chats.yaml` (bare number only):
+
+```yaml
+chats:
+  - alias: support
+    id: -1001234567890
+    name: Support chat
+```
+
+(`alias` is a short `[a-z0-9_-]` name used for the log file and for replies. Remove
+the example chats you don't need.)
+
+Restart to pick up the config:
+
+```bash
+pkill -f poller.py
+```
+
+launchd revives it in ~30 seconds with the new config.
+
+## 5. Verify
+
+```bash
+launchctl list | grep tg-hub     # PID and last exit code
+tail -f var/logs/support.log     # send a message in the group; a line appears in seconds
+tail var/errors.log              # must stay quiet; any problem lands here first
+```
 
 ## Using it from Claude Code
 
-The installer links the `tg` skill into `~/.claude/skills/`. In Claude Code, ask it to
-watch or reply in the chat; it reads `var/logs/<alias>.log` and drops replies into
-`var/outbox/`. The bot sends replies **as the bot**, not as you.
+The installer links the `tg` skill into `~/.claude/skills/`. Ask Claude to watch or
+reply in the chat: it reads `var/logs/<alias>.log` and drops reply jobs into
+`var/outbox/`. Replies are sent **by the bot**, under its name.
 
 ## Limits of bot mode
 
-- **No history.** The bot sees only messages sent after it joined. To read older
-  history you need userbot mode (see INSTALL.md).
+- **No history.** Only messages sent after the bot joined and while the service polls.
+  If the service is down for more than 24h, Telegram drops the queued updates.
 - **Privacy must stay disabled**, or the bot stops seeing group messages.
-- **Groups and channels the bot is in only.** No private dialogs of other people.
+- **Groups the bot is in only.** No private dialogs of other people.
+- Full history and personal-account monitoring exist in userbot mode: see INSTALL.md.
 
 ## Managing the service
 
@@ -99,3 +110,21 @@ pkill -f poller.py                                              # restart (launc
 launchctl unload ~/Library/LaunchAgents/com.tg-hub.plist       # actually stop
 launchctl load   ~/Library/LaunchAgents/com.tg-hub.plist       # start again
 ```
+
+## Uninstall
+
+```bash
+launchctl unload ~/Library/LaunchAgents/com.tg-hub.plist
+rm ~/Library/LaunchAgents/com.tg-hub.plist
+rm -rf ~/.claude/skills/tg ~/.tg-session
+# then delete the repo directory
+```
+
+Also revoke the token at @BotFather (`/revoke`) if the bot is retired.
+
+## A note on file sending
+
+Replies can attach local files (see the skill). The poller refuses to send anything
+from credential directories (`.ssh`, `.tg-session`, etc.), but the real safety net is
+that your agent asks you before sending. Keep it that way: do not put the send step on
+an auto-approve list.
