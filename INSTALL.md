@@ -33,7 +33,7 @@ script), installs dependencies, creates `~/.tg-session/.env` from the template, 
 with this repo's path baked in. It will print "SETUP NOT COMPLETE" with the remaining
 steps: that is expected on the first run.
 
-If it warns that `ffmpeg` is missing, that only disables video frame extraction. You can
+If it warns that `ffmpeg` is missing, that disables video frames and video audio transcription. You can
 ignore it, or install it with `brew install ffmpeg` (needs Homebrew).
 
 ## Step 2: fill credentials

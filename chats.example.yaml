@@ -1,10 +1,13 @@
-# Chats under monitoring. One process serves all of them: telethon's sqlite session
-# lock forbids a second client, so "one process per chat" is impossible by design.
+# Chats under monitoring. One process serves all of them; only the chats listed here
+# are read (explicit opt-in, not a filter on top of "read everything").
 #
-# ONLY the chats listed here are read. Every other dialog on the account is left
-# untouched: explicit opt-in, not a filter on top of "read everything".
+# Find a chat id:
+#   bot mode     - start the service, send a message in the chat, read the id from
+#                  var/errors.log
+#   userbot mode - uv run python3 poller.py --list-dialogs
 #
-# Find a chat id: uv run python3 poller.py --list-dialogs
+# bootstrap and transcribe_prompt matter mostly for userbot mode; bots have no history,
+# so bootstrap is inert there.
 #
 # alias             - short name [a-z0-9_-]; addresses the outbox and names the log.
 #                     The cursor is keyed by id, not alias: renaming keeps the position.

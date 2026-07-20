@@ -158,12 +158,12 @@ the JSON (hand-quoted heredocs produce invalid JSON that goes straight to `.fail
 ```bash
 cd ~/projects/tg-assistant/var/outbox
 uv run python3 - <<'EOF'
-import json, os, tempfile
+import json, os, tempfile, uuid
 job = {"chat": "acme", "reply_to": 1224, "text": "message text"}
 fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=".")
 with os.fdopen(fd, "w") as f:
     json.dump(job, f, ensure_ascii=False)
-os.rename(tmp, tempfile.mktemp(suffix=".json", dir="."))
+os.rename(tmp, f"{uuid.uuid4().hex}.json")
 EOF
 ```
 

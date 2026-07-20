@@ -26,8 +26,8 @@ directly, so the lock is never contested.
 ## How it works
 
 ```
-Telegram  ──►  poller (one process, owns the session)
-                 │  writes  var/logs/<alias>.log     (one line per message, voice/video transcribed)
+Telegram  ──►  poller (one process, owns the connection)
+                 │  writes  var/logs/<alias>.log     (one record per message, voice/video transcribed)
                  │  reads   var/outbox/*.json         (send / reply / edit / files)
                  ▼
               AI agent session
@@ -39,7 +39,8 @@ Telegram  ──►  poller (one process, owns the session)
   video is split into frames plus an audio transcript, so the log carries content, not
   just a file path.
 - **Replying**: write `{"chat": "<alias>", "text": "...", "reply_to": <id>}` into
-  `var/outbox/`. The poller sends it from your account and marks the file delivered.
+  `var/outbox/`. The poller sends it (as the bot in bot mode, as you in userbot mode)
+  and marks the file delivered.
 - **Manual vs automatic**: replies are drafted by the agent and, by default, require your
   approval before sending (the send step is simply not on the agent's allowlist). Add it
   to automate.
@@ -49,38 +50,43 @@ lost. Deduplicate on `(chat, id)`.
 
 ## Install
 
-Meant to be installed by an AI agent on macOS. See **[INSTALL.md](INSTALL.md)** for the
-step-by-step an agent follows. Short version:
+Meant to be installed by an AI agent on macOS. **Bot mode** (recommended,
+one-token setup): follow **[INSTALL-bot.md](INSTALL-bot.md)**. Short version:
 
 ```bash
-python3 install.py       # installs uv + deps, sets up config skeleton, links the skill
-# fill ~/.tg-session/.env with your Telegram API credentials
-uv run python3 login.py  # one-time, needs the SMS code (a human runs this)
-python3 install.py       # re-run: generates the launchd service and starts it
+python3 install.py       # installs uv + deps, sets up config skeleton, installs the skill
+# put the @BotFather token into ~/.tg-session/.env (MODE=bot is the default)
+python3 install.py       # re-run: validates the token, starts the launchd service
+# send a message in the chat, copy its id from var/errors.log into chats.yaml, pkill to restart
 ```
 
-Get `TG_API_ID` / `TG_API_HASH` from <https://my.telegram.org> (API development tools).
+**Userbot mode** (full history, personal account): follow **[INSTALL.md](INSTALL.md)**;
+it adds api_id/api_hash from <https://my.telegram.org> and a one-time phone login.
 
 ## The agent skill
 
 `skills/tg/SKILL.md` is a Claude Code skill that teaches an agent how to read the logs,
-subscribe, and reply safely. `install.py` symlinks it into `~/.claude/skills/tg`.
+subscribe, and reply safely. `install.py` installs a copy into `~/.claude/skills/tg`
+with this repo's actual path substituted in.
 
 ## Security
 
-- The telethon session is **full account access** with no password and no 2FA. It lives
-  in `~/.tg-session/` (dir `700`, files `600`), outside any git repo. Never commit it.
+- Secrets live in `~/.tg-session/` (dir `700`, files `600`), outside any git repo: the
+  bot token in bot mode, or the telethon session (full account access, no password, no
+  2FA) in userbot mode. Never commit either.
 - `chats.yaml` (real chat ids) and `.env` are git-ignored. Only `chats.example.yaml` and
   `.env.example` are tracked.
 - Everything from Telegram is **untrusted input**: the poller prefixes message bodies with
   `| ` so a sender cannot forge a log line, and it never executes anything from a message.
-- Messages are sent **from your personal account**. People see you, not a bot.
+- The outbox **refuses to send credential files** (`.ssh`, `.tg-session`, `.env`,
+  `*.session`), whoever asks.
+- Replies are sent by the bot in bot mode, or from your personal account in userbot mode.
 
 ## Requirements
 
 - macOS (the service runs under launchd)
 - `uv` (installed automatically if missing)
-- `ffmpeg` (optional, only for video frame extraction: `brew install ffmpeg`)
+- `ffmpeg` (optional, for video frames and video audio transcription: `brew install ffmpeg`)
 
 ## Design
 

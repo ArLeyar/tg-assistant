@@ -1,7 +1,7 @@
 [project]
 name = "tg-assistant"
 version = "0.1.0"
-description = "Multi-chat telethon hub: chat monitoring, automatic voice transcription, replies from an outbox"
+description = "Local Telegram monitoring hub for AI agents: per-chat logs, voice/video transcription, file outbox; bot (Bot API) and userbot (telethon) modes"
 requires-python = ">=3.13"
 dependencies = [
     "telethon>=1.36",

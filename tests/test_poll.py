@@ -322,7 +322,7 @@ async def test_bot_update_lands_in_log_and_offset_advances(hub, chats):
     assert "id=42" in log and "chat=alpha" in log
     assert "| hi" in log
     assert "John Doe" in log, "sender name from the update was not prefilled"
-    assert (hub.state / "botapi.offset").read_text() == "100"
+    assert (hub.state / "botapi.111111111.offset").read_text() == "100"
 
 
 async def test_bot_unknown_chat_is_logged_with_id(hub, chats):
@@ -336,7 +336,7 @@ async def test_bot_unknown_chat_is_logged_with_id(hub, chats):
 
     assert "999123" in hub.errors.read_text()
     assert hub.log_file(chats[0]).read_text() == ""
-    assert (hub.state / "botapi.offset").read_text() == "100", "offset must advance past foreign chats"
+    assert (hub.state / "botapi.111111111.offset").read_text() == "100", "offset must advance past foreign chats"
 
 
 async def test_bot_render_failure_writes_stub_not_crash(hub, chats, monkeypatch):
@@ -352,7 +352,7 @@ async def test_bot_render_failure_writes_stub_not_crash(hub, chats, monkeypatch)
         await poller.run_bot(hub, api)
 
     assert "render_failed" in hub.log_file(chats[0]).read_text()
-    assert (hub.state / "botapi.offset").read_text() == "100"
+    assert (hub.state / "botapi.111111111.offset").read_text() == "100"
 
 
 async def test_bot_message_adapter_maps_telethon_fields():
@@ -416,6 +416,56 @@ async def test_broken_yaml_exits_friendly_not_traceback(tmp_path):
     with pytest.raises(SystemExit) as e:
         load_chats(bad)
     assert "chats.yaml" in str(e.value)
+
+
+async def test_bot_5xx_is_transient_not_a_verdict(monkeypatch):
+    """A passing Telegram 502 must NOT stamp media download_failed forever."""
+    import urllib.error
+    import poller
+
+    def boom(req, timeout=None):
+        raise urllib.error.HTTPError(url="u", code=502, msg="bad gateway", hdrs=None, fp=None)
+
+    monkeypatch.setattr(poller.urllib.request, "urlopen", boom)
+    api = poller.BotApi("t0ken")
+    with pytest.raises(OSError):  # OSError is in TRANSIENT: offset holds, redelivery
+        await api.call("getFile", file_id="x")
+
+
+async def test_bot_poll_and_sticker_are_not_blank_records(hub, chats):
+    """A poll or sticker must leave a trace, not an empty record."""
+    from poller import BotApiMessage
+
+    poll = BotApiMessage({"message_id": 6, "date": 1752770000, "chat": {"id": 1},
+                          "from": {"id": 7, "first_name": "John"},
+                          "poll": {"question": "lunch where?"}}, api=None)
+    assert poll.media and poll._file_id is None, "poll must route to nothing_to_download"
+    assert poll.text == "lunch where?"
+
+    sticker = BotApiMessage({"message_id": 7, "date": 1752770000, "chat": {"id": 1},
+                             "from": {"id": 7, "first_name": "John"},
+                             "sticker": {"file_id": "st1"}}, api=None)
+    assert sticker.media and sticker._file_id == "st1"
+
+
+async def test_bot_send_echoes_own_message_into_log(hub, chats):
+    """Bot API never echoes the bot's sends back through getUpdates: the outbox writes
+    the [OWN] record itself, or the duplicate-reply check goes blind."""
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+
+    async def fake_call(method, **params):
+        return {"message_id": 777}
+
+    client.call = fake_call
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "my reply"}))
+
+    await process_outbox(hub, client)
+
+    log = hub.log_file(chats[0]).read_text()
+    assert "id=777" in log and "[OWN]" in log
+    assert "| my reply" in log, "body must be quoted like any other record"
 
 
 async def test_bot_flood_maps_to_floodwait(monkeypatch):

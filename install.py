@@ -11,7 +11,8 @@ Steps:
   3. Warn if ffmpeg is missing (optional: only video-frame extraction needs it).
   4. Ensure ~/.tg-session/ (700) and its .env (600); validate the required keys.
   5. Ensure chats.yaml exists (copied from chats.example.yaml).
-  6. Symlink the bundled `tg` skill into ~/.claude/skills/tg.
+  6. Install the bundled `tg` skill into ~/.claude/skills/tg (a copy with this
+     repo's actual path substituted in).
   7. If credentials are filled in AND the session exists, generate the launchd
      plist and load the service. Otherwise print exactly what is left to do.
 
@@ -19,10 +20,12 @@ This script never logs in the userbot session: that needs an interactive phone
 code a script cannot supply. Run `uv run python3 login.py` once for that.
 """
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
@@ -97,6 +100,24 @@ def env_ready(env: dict[str, str]) -> bool:
             and bool(env.get("TG_PHONE")) and not env["TG_PHONE"].startswith("+10000000000"))
 
 
+def check_bot_token(token: str) -> bool:
+    """getMe before loading the service: a mistyped/revoked token would otherwise
+    print DONE and leave launchd in a silent 30s crash loop."""
+    try:
+        with urllib.request.urlopen(
+                f"https://api.telegram.org/bot{token}/getMe", timeout=15) as r:
+            me = json.load(r).get("result", {})
+    except Exception as e:
+        say(f"ERROR: token check failed ({type(e).__name__}). Wrong/revoked token, or no network.")
+        return False
+    say(f"token OK: bot @{me.get('username')}")
+    if not me.get("can_read_all_group_messages"):
+        say("WARNING: privacy mode is ON for this bot. It will NOT see normal group "
+            "messages. Fix: @BotFather -> /setprivacy -> Disable, then re-add the bot "
+            "to the group.")
+    return True
+
+
 def ensure_chats() -> bool:
     """True only when chats.yaml holds REAL content. Existence is not enough: after
     the first pass the file exists as an untouched template copy, and treating that
@@ -129,13 +150,16 @@ def link_skill() -> None:
 
 
 def gen_and_load_plist(uv: str) -> None:
+    def esc(s: str) -> str:  # plist is XML; an `&` in a folder name would corrupt it
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
     uv_dir = str(Path(uv).parent)
     path_env = f"{uv_dir}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     body = PLIST_TMPL.read_text()
     body = (body.replace("__LABEL__", LABEL)
-                .replace("__UV_PATH__", uv)
-                .replace("__WORKDIR__", str(REPO))
-                .replace("__PATH__", path_env))
+                .replace("__UV_PATH__", esc(uv))
+                .replace("__WORKDIR__", esc(str(REPO)))
+                .replace("__PATH__", esc(path_env)))
     PLIST_OUT.parent.mkdir(parents=True, exist_ok=True)
     PLIST_OUT.write_text(body)
     (REPO / "var").mkdir(exist_ok=True)
@@ -150,8 +174,9 @@ def main() -> None:
     run([uv, "sync"], cwd=REPO)
 
     if not shutil.which("ffmpeg"):
-        say("WARNING: ffmpeg not found. Video frame extraction is disabled until you run "
-            "`brew install ffmpeg`. Voice and everything else still work.")
+        say("WARNING: ffmpeg not found. Video frame extraction AND video audio "
+            "transcription are disabled until you run `brew install ffmpeg`. Voice "
+            "messages and everything else still work.")
 
     env = ensure_env()
     chats_ok = ensure_chats()
@@ -159,6 +184,8 @@ def main() -> None:
 
     m = env_mode(env)
     creds_ok = env_ready(env)
+    if creds_ok and m == "bot":
+        creds_ok = check_bot_token(env["TG_BOT_TOKEN"])
     # A bot authorizes with its token on the first poller start, so no pre-existing
     # session is required. A userbot needs the login.py session before it can run.
     if m == "bot":

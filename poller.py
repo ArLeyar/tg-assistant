@@ -1,9 +1,11 @@
-"""Multi-chat userbot poller: N chats in one process, one cursor and one log per chat,
-automatic transcription of incoming voice messages.
+"""Multi-chat Telegram poller: N chats in one process, one log per chat, automatic
+transcription of incoming voice and video. Two modes (MODE in ~/.tg-session/.env):
+userbot (telethon, personal account, polling with per-chat cursors, full history) and
+bot (plain Bot API, token only, getUpdates long polling, new messages only).
 
-Why a single process: telethon locks the session's sqlite file. A second client
-crashes with `database is locked`, so "one process per chat" is not possible: a single
-owner of the session serves all chats.
+Why a single process: telethon locks the session's sqlite file (userbot), and only one
+consumer may poll a bot's getUpdates (bot). Either way a second client kills the first,
+so a single owner serves all chats and everything else talks to it through files.
 
 Launch (detached, otherwise the harness kills the process):
     (nohup uv run --with telethon --with python-dotenv --with pyyaml \
@@ -184,6 +186,9 @@ class Hub:
         self.errors = base / "errors.log"
         for d in (self.logs, self.state, self.media, self.outbox):
             d.mkdir(parents=True, exist_ok=True)
+        # Private chat content lives here (logs, downloaded attachments): not for
+        # other local users' eyes regardless of the umask this ran under.
+        os.chmod(base, 0o700)
         # Create logs empty right away: without the file `tail -f` fails with "No
         # such file", and subscribing to a new chat would silently wake nobody until
         # the first message.
@@ -324,8 +329,10 @@ async def transcribe(path: Path, prompt: str | None, hub: Hub) -> tuple[str | No
         return None, "no_script"
     out_file = path.with_suffix(".txt")
     err_file = path.with_suffix(".stderr")
-    cmd = ["uv", "run", "--quiet", *deps, "python3", str(script),
-           str(path), "-o", str(out_file)]
+    # A custom script (no injected deps) must be uv's TARGET: only then does uv read
+    # its PEP 723 inline metadata. `uv run python3 script.py` would skip it entirely.
+    runner = ["uv", "run", "--quiet", *deps, "python3"] if deps else ["uv", "run", "--quiet"]
+    cmd = [*runner, str(script), str(path), "-o", str(out_file)]
     if prompt:
         cmd += ["-p", prompt]
     try:
@@ -618,6 +625,9 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             if len(files) > 10:
                 raise ValueError("more than 10 files in one job; Telegram albums cap at 10, split into several jobs")
             for f in files:
+                if not Path(f).is_absolute():
+                    raise ValueError(f"path must be absolute: {f} (relative would resolve "
+                                     f"against the daemon's cwd, not the sender's)")
                 if not Path(f).is_file():
                     raise ValueError(f"file not found: {f}")
                 why = refuse_sensitive(Path(f))
@@ -637,15 +647,25 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             if spec.get("edit_id"):
                 await client.edit_message(chat.id, spec["edit_id"], text)
                 path.rename(path.with_suffix(f".json.edited_{spec['edit_id']}"))
+                sent_id = None
             elif files:
                 sent = await client.send_file(
                     chat.id, files, caption=text or None, reply_to=spec.get("reply_to")
                 )
                 first = sent[0] if isinstance(sent, list) else sent
                 path.rename(path.with_suffix(f".json.sent_{first.id}"))
+                sent_id = first.id
             else:
                 sent = await client.send_message(chat.id, text, reply_to=spec.get("reply_to"))
                 path.rename(path.with_suffix(f".json.sent_{sent.id}"))
+                sent_id = sent.id
+            # Bot API never echoes the bot's own sends back through getUpdates, so
+            # without this the log carries no evidence a reply already went out and
+            # the skill's duplicate-reply check is blind. Userbot mode skips this:
+            # its own echo arrives through polling and would double-log.
+            if sent_id is not None and isinstance(client, BotApi):
+                hub.append_log(chat, f"--- id={sent_id} chat={chat.alias} {_now()}UTC bot [OWN]\n"
+                                     + quote_body(text))
             hub.retry_after.pop(path.name, None)
             hub.logged.discard(f"outbox-stuck:{path.name}")
             hub.logged.discard(f"outbox-flood:{path.name}")
@@ -779,7 +799,13 @@ class BotApi:
             with urllib.request.urlopen(req, timeout=http_timeout) as r:
                 payload = json.load(r)
         except urllib.error.HTTPError as e:
-            # 4xx/5xx still carry a JSON body with the reason; a 429 carries retry_after.
+            # 5xx is Telegram having a moment, not a verdict on the request. Raise it
+            # as OSError so it lands in TRANSIENT: the offset holds and the update is
+            # redelivered, instead of the attachment being stamped download_failed
+            # forever over a passing 502.
+            if e.code >= 500:
+                raise OSError(f"{method}: HTTP {e.code}") from None
+            # 4xx still carries a JSON body with the reason; a 429 carries retry_after.
             try:
                 payload = json.load(e)
             except Exception:
@@ -877,9 +903,19 @@ class BotApiMessage:
         self.voice, self.audio = bool(voice), bool(audio)
         mime = (doc or video or {}).get("mime_type", "") or ""
         self.video = bool(video or vnote or mime.startswith("video/"))
-        blob = voice or audio or video or vnote or doc or (photo and photo[-1])
+        blob = (voice or audio or video or vnote or doc or msg.get("sticker")
+                or (photo and photo[-1]))
         self._file_id = blob and blob.get("file_id")
         self.media = bool(blob)
+        if not blob and any(k in msg for k in ("poll", "location", "contact", "venue", "dice")):
+            # No file to fetch, but the message is not empty either: media=True with no
+            # file_id routes render() to <media:nothing_to_download>, same as the
+            # userbot path for polls and locations. Silence here would log a poll as a
+            # blank record and the fact of it would evaporate.
+            self.media = True
+            poll = msg.get("poll")
+            if poll and not self.text:
+                self.text = poll.get("question") or ""
         duration = (voice or audio or video or vnote or {}).get("duration")
         self.file = SimpleNamespace(duration=duration, mime_type=mime) if blob else None
 
@@ -905,16 +941,22 @@ class BotApiMessage:
         return await self._api.download_file(self._file_id, file)
 
 
+def _offset_file(hub: Hub) -> Path:
+    # Keyed by bot id: after a token rotation the old bot's offset would otherwise be
+    # fed to the new bot, silently confirming (discarding) its queued updates.
+    return hub.state / f"botapi.{hub.self_id}.offset"
+
+
 def _read_offset(hub: Hub) -> int:
     try:
-        return int((hub.state / "botapi.offset").read_text().strip() or 0)
+        return int(_offset_file(hub).read_text().strip() or 0)
     except FileNotFoundError:
         return 0
 
 
 def _write_offset(hub: Hub, value: int) -> None:
     """Same atomic discipline as chat cursors: tmp + fsync + replace + dir fsync."""
-    target = hub.state / "botapi.offset"
+    target = _offset_file(hub)
     tmp = target.with_suffix(".tmp")
     with tmp.open("w") as f:
         f.write(str(value))
@@ -953,6 +995,13 @@ async def run_bot(hub: Hub, api: BotApi) -> None:
             hub.last_ok = loop.time()
             hub.logged.discard("botapi-poll")
             hub.logged.discard("botapi-transient")
+        except FloodError as e:
+            # Telegram told us exactly when to come back. Polling every 5s anyway
+            # would prolong the ban. The answer is also proof Telegram is alive, so
+            # feed the watchdog rather than let it suicide mid-flood.
+            hub.last_ok = loop.time()
+            await asyncio.sleep(getattr(e, "seconds", 60))
+            continue
         except Exception:
             hub.log_once("botapi-poll", "getUpdates failing")
             if loop.time() - hub.last_ok > STALE_AFTER:

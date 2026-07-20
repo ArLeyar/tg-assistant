@@ -33,7 +33,7 @@ sudo) and dependencies, creates `~/.tg-session/.env` from the template, and inst
 the `tg` skill into `~/.claude/skills/` with this repo's actual path baked in. It
 prints "SETUP NOT COMPLETE" asking for the token: expected.
 
-An `ffmpeg` warning only disables video frame extraction; ignore it or
+An `ffmpeg` warning disables video frames and video audio transcription; ignore it or
 `brew install ffmpeg`.
 
 ## 3. Put in the token
@@ -100,7 +100,10 @@ reply in the chat: it reads `var/logs/<alias>.log` and drops reply jobs into
 - **No history.** Only messages sent after the bot joined and while the service polls.
   If the service is down for more than 24h, Telegram drops the queued updates.
 - **Privacy must stay disabled**, or the bot stops seeing group messages.
-- **Groups the bot is in only.** No private dialogs of other people.
+- **Groups the bot is in only.** No private dialogs of other people, no channel posts,
+  and message edits are not captured.
+- **Attachments over 20 MB cannot be downloaded** (Bot API limit); they are logged as
+  `<media:download_failed>`.
 - Full history and personal-account monitoring exist in userbot mode: see INSTALL.md.
 
 ## Managing the service
