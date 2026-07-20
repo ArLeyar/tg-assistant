@@ -7,6 +7,12 @@ and only in chats it is a member of. macOS only.
 Give this whole file to your AI agent (Claude Code) and let it run the steps, or follow
 them yourself. Only step 1 happens in Telegram; everything else is the agent's job.
 
+No Claude Code yet? Install it first and sign in on first launch:
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
 ## 1. Create the bot (2 minutes, in Telegram, human does this)
 
 1. Open a chat with **@BotFather**.
