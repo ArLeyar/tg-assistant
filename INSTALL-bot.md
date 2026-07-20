@@ -117,6 +117,9 @@ reply in the chat: it reads `var/logs/<alias>.log` and drops reply jobs into
   and message edits are not captured.
 - **Attachments over 20 MB cannot be downloaded** (Bot API limit); they are logged as
   `<media:download_failed>`.
+- **One consumer per token.** If anything else polls this bot's getUpdates (another
+  script, another machine), Telegram serves only one of them and the poller logs
+  `Conflict: terminated by other getUpdates request`. Give this hub its own bot.
 - Full history and personal-account monitoring exist in userbot mode: see INSTALL.md.
 
 ## Managing the service
