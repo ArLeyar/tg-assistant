@@ -171,14 +171,21 @@ def gen_and_load_plist(uv: str) -> None:
 def update() -> None:
     """Pull the latest hub code, then fall through to the normal (idempotent) install:
     uv sync picks up new deps, the skill copy is refreshed, the service is reloaded
-    with the new code. ff-only: locally edited code fails loudly instead of merging."""
+    with the new code. ff-only: locally edited code fails loudly instead of merging.
+
+    Note: --update runs whatever is on origin/main, unverified. That is the same trust
+    you extended by cloning the repo; keep the remote you trust.
+    """
     run(["git", "-C", str(REPO), "fetch", "--quiet", "origin", "main"])
     before = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
                             capture_output=True, text=True).stdout.strip()
     run(["git", "-C", str(REPO), "pull", "--ff-only", "origin", "main"])
     after = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
                            capture_output=True, text=True).stdout.strip()
-    say("already up to date" if before == after else f"updated {before[:7]} -> {after[:7]}")
+    if before == after:
+        say("already up to date; nothing to do")
+        raise SystemExit(0)  # don't churn a healthy service when nothing changed
+    say(f"updated {before[:7]} -> {after[:7]}")
 
 
 def main() -> None:

@@ -946,6 +946,33 @@ async def test_mixed_media_splits_into_homogeneous_albums(hub, chats, tmp_path):
     assert list(hub.outbox.glob("*.sent_*")), "job not marked delivered"
 
 
+def test_album_groups_heic_is_a_document_not_a_photo():
+    """telethon renders only png/jpg/jpeg as photos: heic/webp/gif are documents. A
+    heic bucketed with a real jpg would recreate the photo+document MediaInvalidError."""
+    from poller import album_groups
+
+    groups = album_groups(["a.jpg", "b.heic", "c.pdf", "d.mp4"], FakeClient())
+    assert groups == [["a.jpg", "d.mp4"], ["b.heic", "c.pdf"]], "heic must not sit with jpg"
+
+
+def test_album_groups_bot_sends_one_group():
+    """Bot API sends everything as documents, homogeneous by construction: never split
+    (splitting would double a mixed job into two messages for no benefit)."""
+    from poller import album_groups, BotApi
+
+    assert album_groups(["a.jpg", "b.pdf"], BotApi("t")) == [["a.jpg", "b.pdf"]]
+
+
+async def test_bot_animation_is_not_a_blank_record():
+    """A GIF (Telegram 'animation') must leave a trace, not an empty log line."""
+    from poller import BotApiMessage
+
+    m = BotApiMessage({"message_id": 8, "date": 1752770000, "chat": {"id": 1},
+                       "from": {"id": 7, "first_name": "John"},
+                       "animation": {"file_id": "gif1"}}, api=None)
+    assert m.media and m._file_id == "gif1"
+
+
 async def test_missing_file_fails_before_send(hub, chats):
     """The path is checked locally: half a message can't be sent without the promised file."""
     client = FakeClient()

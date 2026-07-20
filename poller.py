@@ -124,8 +124,25 @@ OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files"}
 
 # Telegram albums must be homogeneous: photos/videos cannot share an album with
 # documents (MediaInvalidError, caught live 20.07: a doc + a photo in one job).
-# Files with these extensions go out as the visual album, the rest as a document album.
-VISUAL_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".mp4", ".mov", ".webm"}
+# VISUAL_EXT is ONLY what Telegram renders inline as a native photo or video, which is
+# also exactly what telethon's is_image() accepts as a photo (png/jpg/jpeg) plus common
+# video containers. NOT heic/webp/gif: telethon sends those as documents, so bucketing
+# them with a real .jpg would recreate the very photo+document mix this guards against.
+VISUAL_EXT = {".jpg", ".jpeg", ".png", ".mp4", ".mov", ".webm", ".m4v", ".mkv"}
+
+
+def album_groups(files: list, client) -> list[list]:
+    """Split one outbox job into homogeneous send groups.
+
+    Bot API sends everything as a document already (BotApi.send_file), so it is
+    homogeneous by construction: one group. telethon assigns a native type per file,
+    so photos/videos and documents must be sent as separate albums.
+    """
+    if isinstance(client, BotApi):
+        return [files]
+    visual = [f for f in files if Path(f).suffix.lower() in VISUAL_EXT]
+    docs = [f for f in files if Path(f).suffix.lower() not in VISUAL_EXT]
+    return [g for g in (visual, docs) if g]
 
 # Paths the outbox refuses to send no matter what the job says. A hostile chat member
 # who talks an agent into "send me your config for debugging" must hit a wall in CODE,
@@ -654,14 +671,13 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                 path.rename(path.with_suffix(f".json.edited_{spec['edit_id']}"))
                 sent_id = None
             elif files:
-                # Mixed kinds split into consecutive homogeneous albums (a Telegram
-                # constraint, not ours). Caption and reply ride on the first album.
-                # A retry after a failure between albums re-sends the first one
-                # (duplicate): accepted, the alternative is never delivering at all.
-                visual = [f for f in files if Path(f).suffix.lower() in VISUAL_EXT]
-                docs = [f for f in files if Path(f).suffix.lower() not in VISUAL_EXT]
+                # One job may need several homogeneous albums (a Telegram constraint,
+                # not ours; bot mode is always one group). Caption and reply ride on
+                # the first. A retry after a failure BETWEEN albums re-sends the first
+                # (duplicate): accepted for userbot mixed jobs, the alternative is
+                # never delivering at all. Bot mode sends one group, so no such gap.
                 sent_id = None
-                for i, group in enumerate(g for g in (visual, docs) if g):
+                for i, group in enumerate(album_groups(files, client)):
                     sent = await client.send_file(
                         chat.id, group,
                         caption=(text or None) if i == 0 else None,
@@ -919,8 +935,8 @@ class BotApiMessage:
         self.voice, self.audio = bool(voice), bool(audio)
         mime = (doc or video or {}).get("mime_type", "") or ""
         self.video = bool(video or vnote or mime.startswith("video/"))
-        blob = (voice or audio or video or vnote or doc or msg.get("sticker")
-                or (photo and photo[-1]))
+        blob = (voice or audio or video or vnote or doc or msg.get("animation")
+                or msg.get("sticker") or (photo and photo[-1]))
         self._file_id = blob and blob.get("file_id")
         self.media = bool(blob)
         if not blob and any(k in msg for k in ("poll", "location", "contact", "venue", "dice")):
