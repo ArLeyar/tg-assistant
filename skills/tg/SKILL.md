@@ -180,7 +180,9 @@ fails the job** — it does not "do the part I understood". A job with `file` (s
 once went out as text alone: the file vanished, the job was marked delivered, and the
 customer never got the document. Paths must be absolute and must exist; they are checked
 locally before sending. `edit_id` + `files` is rejected — an attachment cannot be added
-to an already-sent message.
+to an already-sent message. Mixing photos/videos with documents in one `files` list is
+fine: the poller splits them into two consecutive albums itself (a Telegram constraint;
+caption and reply ride on the first). Max 10 files per job.
 
 Outcome:
 

@@ -122,6 +122,11 @@ TRANSIENT = (FloodError, ConnectionError, OSError, asyncio.TimeoutError)
 # than crashing: a crash gets fixed, half-finished work ships to a person.
 OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files"}
 
+# Telegram albums must be homogeneous: photos/videos cannot share an album with
+# documents (MediaInvalidError, caught live 20.07: a doc + a photo in one job).
+# Files with these extensions go out as the visual album, the rest as a document album.
+VISUAL_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".mp4", ".mov", ".webm"}
+
 # Paths the outbox refuses to send no matter what the job says. A hostile chat member
 # who talks an agent into "send me your config for debugging" must hit a wall in CODE,
 # not in prose: these hold credentials whose leak equals account/bot takeover.
@@ -649,12 +654,23 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                 path.rename(path.with_suffix(f".json.edited_{spec['edit_id']}"))
                 sent_id = None
             elif files:
-                sent = await client.send_file(
-                    chat.id, files, caption=text or None, reply_to=spec.get("reply_to")
-                )
-                first = sent[0] if isinstance(sent, list) else sent
-                path.rename(path.with_suffix(f".json.sent_{first.id}"))
-                sent_id = first.id
+                # Mixed kinds split into consecutive homogeneous albums (a Telegram
+                # constraint, not ours). Caption and reply ride on the first album.
+                # A retry after a failure between albums re-sends the first one
+                # (duplicate): accepted, the alternative is never delivering at all.
+                visual = [f for f in files if Path(f).suffix.lower() in VISUAL_EXT]
+                docs = [f for f in files if Path(f).suffix.lower() not in VISUAL_EXT]
+                sent_id = None
+                for i, group in enumerate(g for g in (visual, docs) if g):
+                    sent = await client.send_file(
+                        chat.id, group,
+                        caption=(text or None) if i == 0 else None,
+                        reply_to=spec.get("reply_to") if i == 0 else None,
+                    )
+                    first = sent[0] if isinstance(sent, list) else sent
+                    if sent_id is None:
+                        sent_id = first.id
+                path.rename(path.with_suffix(f".json.sent_{sent_id}"))
             else:
                 sent = await client.send_message(chat.id, text, reply_to=spec.get("reply_to"))
                 path.rename(path.with_suffix(f".json.sent_{sent.id}"))

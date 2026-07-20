@@ -924,6 +924,28 @@ async def test_sends_files_with_caption(hub, chats, tmp_path):
     assert list(hub.outbox.glob("*.sent_9002"))
 
 
+async def test_mixed_media_splits_into_homogeneous_albums(hub, chats, tmp_path):
+    """Doc + photo in one job crashed live with MediaInvalidError: Telegram albums
+    must be homogeneous. One job now goes out as two consecutive albums."""
+    doc = tmp_path / "report.docx"
+    photo = tmp_path / "shot.jpg"
+    doc.write_bytes(b"d")
+    photo.write_bytes(b"p")
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "both", "files": [str(doc), str(photo)], "reply_to": 5}))
+
+    await process_outbox(hub, client)
+
+    assert len(client.files_sent) == 2, "mixed kinds must go as two sends"
+    assert client.files_sent[0]["files"] == [str(photo)], "visual album first"
+    assert client.files_sent[0]["caption"] == "both"
+    assert client.files_sent[0]["reply_to"] == 5
+    assert client.files_sent[1]["files"] == [str(doc)]
+    assert client.files_sent[1]["caption"] is None, "caption must not duplicate"
+    assert list(hub.outbox.glob("*.sent_*")), "job not marked delivered"
+
+
 async def test_missing_file_fails_before_send(hub, chats):
     """The path is checked locally: half a message can't be sent without the promised file."""
     client = FakeClient()
