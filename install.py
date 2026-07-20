@@ -34,7 +34,7 @@ PLIST_OUT = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 SKILL_SRC = REPO / "skills" / "tg"
 SKILL_DST = Path.home() / ".claude" / "skills" / "tg"
 
-REQUIRED_KEYS = ("TG_API_ID", "TG_API_HASH", "TG_PHONE", "TG_SESSION_PATH")
+BASE_KEYS = ("TG_API_ID", "TG_API_HASH", "TG_SESSION_PATH")
 
 
 def say(msg: str) -> None:
@@ -86,8 +86,16 @@ def ensure_env() -> dict[str, str]:
     return env
 
 
+def env_mode(env: dict[str, str]) -> str:
+    return (env.get("MODE") or "userbot").strip().lower()
+
+
 def env_ready(env: dict[str, str]) -> bool:
-    return all(env.get(k) for k in REQUIRED_KEYS) and not env["TG_PHONE"].startswith("+10000000000")
+    if not all(env.get(k) for k in BASE_KEYS):
+        return False
+    if env_mode(env) == "bot":
+        return bool(env.get("TG_BOT_TOKEN"))
+    return bool(env.get("TG_PHONE")) and not env["TG_PHONE"].startswith("+10000000000")
 
 
 def ensure_chats() -> bool:
@@ -139,24 +147,34 @@ def main() -> None:
     chats_ok = ensure_chats()
     link_skill()
 
-    session = Path(env["TG_SESSION_PATH"] + ".session") if env.get("TG_SESSION_PATH") else None
+    m = env_mode(env)
     creds_ok = env_ready(env)
-    session_ok = bool(session and session.exists())
+    # A bot authorizes with its token on the first poller start, so no pre-existing
+    # session is required. A userbot needs the login.py session before it can run.
+    if m == "bot":
+        session_ok = True
+    else:
+        session = Path(env["TG_SESSION_PATH"] + ".session") if env.get("TG_SESSION_PATH") else None
+        session_ok = bool(session and session.exists())
 
     if creds_ok and session_ok and chats_ok:
         gen_and_load_plist(uv)
-        say("DONE. The poller is running under launchd.")
+        say(f"DONE. The poller is running under launchd (mode={m}).")
         return
 
     say("SETUP NOT COMPLETE. Remaining steps:")
     if not creds_ok:
-        say(f"  - fill {ENV}: TG_API_ID, TG_API_HASH, TG_PHONE (from https://my.telegram.org)")
+        keys = "TG_API_ID, TG_API_HASH, TG_BOT_TOKEN" if m == "bot" else "TG_API_ID, TG_API_HASH, TG_PHONE"
+        say(f"  - fill {ENV}: {keys}")
+        if m == "bot":
+            say("    (API id/hash from https://my.telegram.org; bot token from @BotFather)")
     if not session_ok:
         say("  - log in once (needs the SMS code, a human must run this):")
         say(f"      cd {REPO} && uv run python3 login.py")
     if not chats_ok:
-        say(f"  - edit {REPO / 'chats.yaml'} with real chat ids "
-            f"(find them: uv run python3 poller.py --list-dialogs)")
+        hint = ("get the id from @userinfobot or the log after the bot joins"
+                if m == "bot" else "find them: uv run python3 poller.py --list-dialogs")
+        say(f"  - edit {REPO / 'chats.yaml'} with real chat ids ({hint})")
     say("Then re-run: python3 install.py")
 
 

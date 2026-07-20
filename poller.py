@@ -677,35 +677,110 @@ def make_client() -> TelegramClient:
     )
 
 
+def mode() -> str:
+    """userbot (personal account, poll + history) or bot (@BotFather token, events only)."""
+    return (os.environ.get("MODE") or "userbot").strip().lower()
+
+
+async def start_client(client: TelegramClient) -> None:
+    """Connect. A bot authorizes with its token; a userbot uses the login.py session."""
+    if mode() == "bot":
+        await client.start(bot_token=os.environ["TG_BOT_TOKEN"])
+    else:
+        await client.start()
+
+
+async def ingest(hub: Hub, client: TelegramClient, chat: Chat, m) -> None:
+    """Render one message and append it to the chat log (bot mode: no cursor).
+
+    Unlike poll_chat, there is nothing to protect with a cursor here: the event is a
+    live push, not a re-readable range. A parse failure logs a stub and moves on
+    rather than re-raising, since a dropped event cannot be fetched again.
+    """
+    try:
+        line = await render(hub, client, chat, m)
+    except Exception:
+        hub.log_error(f"render {chat.alias} id={getattr(m, 'id', '?')}")
+        line = f"--- id={getattr(m, 'id', '?')} chat={chat.alias} <render_failed: see errors.log>"
+    hub.append_log(chat, line)
+
+
 async def list_dialogs() -> None:
-    async with make_client() as client:
+    client = make_client()
+    await start_client(client)
+    try:
         async for d in client.iter_dialogs():
             print(f"{d.entity.id}\t{d.name}")
+    finally:
+        await client.disconnect()
+
+
+async def run_userbot(hub: Hub, client: TelegramClient) -> None:
+    await asyncio.gather(poll_loop(hub, client), outbox_loop(hub, client))
+
+
+async def run_bot(hub: Hub, client: TelegramClient) -> None:
+    """Bots have no getHistory: no cursor, no bootstrap, new messages only from now on.
+
+    events.NewMessage pushes each message; the outbox loop stays exactly as in userbot
+    mode (send/edit/send_file all work for bots). The bot must already be a member of
+    each configured chat, with privacy mode disabled, or it sees nothing.
+    """
+    from telethon import events, utils
+
+    # Map the resolved peer id back to the chat. A supergroup event carries the marked
+    # -100 id, while the config gives the raw id, so match on the resolved form.
+    by_peer: dict[int, Chat] = {}
+    for c in hub.chats:
+        try:
+            ent = await client.get_entity(c.id)
+            by_peer[utils.get_peer_id(ent)] = c
+        except Exception:
+            hub.log_error(f"bot: cannot resolve chat {c.alias} id={c.id} (is the bot a member?)")
+
+    async def on_msg(event) -> None:
+        chat = by_peer.get(event.chat_id)
+        if chat is not None:
+            await ingest(hub, client, chat, event.message)
+
+    client.add_event_handler(on_msg, events.NewMessage())
+    ob = asyncio.create_task(outbox_loop(hub, client))
+    try:
+        await client.run_until_disconnected()
+    finally:
+        ob.cancel()
+        with suppress(asyncio.CancelledError):
+            await ob
 
 
 async def main(config: Path, base: Path) -> None:
     hub = Hub(base, load_chats(config))
-    async with make_client() as client:
+    client = make_client()
+    await start_client(client)
+    try:
         me = await client.get_me()
         hub.self_id = me.id  # tag our own echo with [OWN]; no need to hardcode the id
-        print(f"poller: {len(hub.chats)} chats, dir={base}, self={me.id}", flush=True)
+        print(f"poller[{mode()}]: {len(hub.chats)} chats, dir={base}, self={me.id}", flush=True)
         loop = asyncio.get_running_loop()
-        tasks = asyncio.gather(poll_loop(hub, client), outbox_loop(hub, client))
-        # SIGTERM (pkill) is a normal stop: let the tasks cancel so transcribe has
-        # time to kill its process group. Without this, the transcriber would
-        # outlive the poller: its own process group, and `pkill -f poller.py`
-        # doesn't find it (its command line shows transcribe.py).
+        runner = asyncio.ensure_future(
+            run_bot(hub, client) if mode() == "bot" else run_userbot(hub, client)
+        )
+        # SIGTERM (pkill) is a normal stop: cancel so transcribe has time to kill its
+        # process group. Without this, the transcriber would outlive the poller: its
+        # own process group, and `pkill -f poller.py` doesn't find it (its command
+        # line shows transcribe.py).
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, tasks.cancel)
+            loop.add_signal_handler(sig, runner.cancel)
         try:
-            await tasks
+            await runner
         except asyncio.CancelledError:
             pass
-        finally:
-            for proc in list(hub.children):  # safety net in case anyone survived
-                _killpg(proc)
-                with suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=5)
+    finally:
+        for proc in list(hub.children):  # safety net in case anyone survived
+            _killpg(proc)
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=5)
+        await client.disconnect()
 
 
 if __name__ == "__main__":

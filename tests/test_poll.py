@@ -278,6 +278,32 @@ async def test_silent_video_marked_no_audio(hub, chats, monkeypatch):
     assert not called["transcribe"], "transcription of a silent video is never triggered"
 
 
+async def test_bot_ingest_writes_rendered_line(hub, chats):
+    """Bot mode: an incoming event is rendered and appended, no cursor involved."""
+    from poller import ingest
+
+    alpha = chats[0]
+    await ingest(hub, FakeClient(), alpha, FakeMessage(id=42, text="hi", sender_id=7))
+
+    log = hub.log_file(alpha).read_text()
+    assert "id=42" in log and "chat=alpha" in log
+    assert "| hi" in log
+
+
+async def test_bot_ingest_survives_bad_message(hub, chats, monkeypatch):
+    """A message that won't render must not throw out of the event handler."""
+    import poller
+
+    async def boom(hub_, client, chat, m):
+        raise RuntimeError("unparseable")
+
+    monkeypatch.setattr(poller, "render", boom)
+    alpha = chats[0]
+    await poller.ingest(hub, FakeClient(), alpha, FakeMessage(id=99, text="x"))
+
+    assert "render_failed" in hub.log_file(alpha).read_text()
+
+
 async def test_bad_message_does_not_wedge_chat(hub, chats, monkeypatch):
     """One message that fails to parse must not jam a chat forever."""
     import poller
