@@ -89,6 +89,19 @@ tail -f var/logs/support.log     # send a message in the group; a line appears i
 tail var/errors.log              # must stay quiet; any problem lands here first
 ```
 
+## 6. Optional: voice and video transcription
+
+Without this, voice messages are logged with a file path but no text. To get
+transcripts (offline, free, Apple Silicon), install the
+[transcribe skill](https://github.com/ArLeyar/transcribe-skill):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ArLeyar/transcribe-skill/main/install.sh | bash
+```
+
+The installer pulls in its own dependencies (ffmpeg, uv, the Whisper model). The poller
+picks it up automatically on the next voice message: no restart needed.
+
 ## Using it from Claude Code
 
 The installer links the `tg` skill into `~/.claude/skills/`. Ask Claude to watch or

@@ -119,10 +119,17 @@ unload` to stop it for real.
 It is idempotent: safe to run any number of times. It never overwrites a filled-in `.env`
 or an existing `chats.yaml`, and it reloads the service.
 
-## Optional: voice transcription
+## Optional: voice and video transcription
 
-Voice and video-audio transcription is optional. If no transcription script is configured,
-voice messages still appear in the log with their file path and a `<voice:...>` marker,
-just without the transcript. To enable it, point `TG_TRANSCRIBE_SCRIPT` in
-`~/.tg-session/.env` at a script that takes `<audio_file> -o <out.txt>` (and optionally
-`-p "<domain prompt>"`).
+Without it, voice messages still appear in the log with their file path and a
+`<voice:...>` marker, just without the transcript. To enable it (offline, free, Apple
+Silicon), install the [transcribe skill](https://github.com/ArLeyar/transcribe-skill):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ArLeyar/transcribe-skill/main/install.sh | bash
+```
+
+The poller finds it automatically (`~/.claude/skills/transcribe`), no restart needed.
+Alternatively, point `TG_TRANSCRIBE_SCRIPT` in `~/.tg-session/.env` at any script that
+takes `<audio_file> -o <out.txt>` (and optionally `-p "<domain prompt>"`); PEP 723
+inline dependencies are honored.

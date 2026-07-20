@@ -87,6 +87,8 @@ with this repo's actual path substituted in.
 - macOS (the service runs under launchd)
 - `uv` (installed automatically if missing)
 - `ffmpeg` (optional, for video frames and video audio transcription: `brew install ffmpeg`)
+- [transcribe skill](https://github.com/ArLeyar/transcribe-skill) (optional, for voice
+  and video transcripts; one-line install, picked up automatically)
 
 ## Design
 
