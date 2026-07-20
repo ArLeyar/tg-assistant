@@ -28,6 +28,7 @@ monitoring either way. Everything goes through files.
 | Is the hub healthy | `launchctl list \| grep tg-hub` + see Health — **`pgrep` alone proves nothing** |
 | What broke | `tail var/errors.log` |
 | Add a chat | see Adding a chat below |
+| Update the hub | `python3 install.py --update` (pull + deps + service reload; config untouched) |
 
 Paths are relative to `~/projects/tg-assistant`. Aliases live in `chats.yaml`.
 

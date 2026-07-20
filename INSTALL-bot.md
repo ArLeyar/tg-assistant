@@ -136,6 +136,17 @@ launchctl unload ~/Library/LaunchAgents/com.tg-hub.plist       # actually stop
 launchctl load   ~/Library/LaunchAgents/com.tg-hub.plist       # start again
 ```
 
+## Updating
+
+Ask your agent to update the hub, or run:
+
+```bash
+python3 install.py --update
+```
+
+Pulls the latest code, refreshes dependencies and the skill, restarts the service.
+Your token, chats.yaml and logs are untouched.
+
 ## Uninstall
 
 ```bash

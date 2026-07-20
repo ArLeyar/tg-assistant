@@ -168,7 +168,22 @@ def gen_and_load_plist(uv: str) -> None:
     say(f"service loaded ({LABEL}); check: launchctl list | grep tg-hub")
 
 
+def update() -> None:
+    """Pull the latest hub code, then fall through to the normal (idempotent) install:
+    uv sync picks up new deps, the skill copy is refreshed, the service is reloaded
+    with the new code. ff-only: locally edited code fails loudly instead of merging."""
+    run(["git", "-C", str(REPO), "fetch", "--quiet", "origin", "main"])
+    before = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+    run(["git", "-C", str(REPO), "pull", "--ff-only", "origin", "main"])
+    after = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                           capture_output=True, text=True).stdout.strip()
+    say("already up to date" if before == after else f"updated {before[:7]} -> {after[:7]}")
+
+
 def main() -> None:
+    if "--update" in sys.argv:
+        update()
     say(f"repo: {REPO}")
     uv = ensure_uv()
     run([uv, "sync"], cwd=REPO)
