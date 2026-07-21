@@ -924,6 +924,88 @@ async def test_sends_files_with_caption(hub, chats, tmp_path):
     assert list(hub.outbox.glob("*.sent_9002"))
 
 
+async def test_topic_message_marked_and_reply_not_forged(hub, chats):
+    """A forum message gets <topic:ID>; a bare topic message must NOT look like a reply
+    to the topic root, but a genuine reply inside a topic keeps its [reply_to]."""
+    client = FakeClient()
+    bare = await render(hub, client, chats[0], FakeMessage(id=50, text="hi", topic_id=42))
+    assert "<topic:42>" in bare
+    assert "[reply_to=" not in bare, "topic root reported as a false reply"
+
+    real = await render(hub, client, chats[0],
+                        FakeMessage(id=51, text="re", topic_id=42, reply_to_msg_id=50))
+    assert "<topic:42>" in real and "[reply_to=50]" in real
+
+
+async def test_topic_name_learned_from_creation_event(hub, chats):
+    """A 'topic created' service message teaches id->name; later messages show it."""
+    class MessageActionTopicCreate:
+        title = "cETH mentor"
+
+    created = FakeMessage(id=42, text="", sender_id=9)
+    created.action = MessageActionTopicCreate()
+    await render(hub, FakeClient(), chats[0], created)
+    assert hub.topics.get(42) == "cETH mentor"
+
+    later = await render(hub, FakeClient(), chats[0], FakeMessage(id=60, topic_id=42, text="x"))
+    assert "<topic:42 cETH mentor>" in later
+
+
+async def test_outbox_userbot_threads_topic_via_reply_to(hub, chats):
+    """Userbot has no separate thread id: a topic-only job folds into reply_to."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "hi", "topic": 42}))
+
+    await process_outbox(hub, client)
+
+    assert client.sent[0]["reply_to"] == 42, "topic not threaded on userbot"
+
+
+async def test_outbox_bot_threads_topic_via_thread_id(hub, chats):
+    """Bot API uses a real message_thread_id, separate from reply."""
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+    calls = []
+
+    async def fake_call(method, **params):
+        calls.append((method, params))
+        return {"message_id": 5}
+
+    client.call = fake_call
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "hi", "topic": 42, "reply_to": 7}))
+
+    await process_outbox(hub, client)
+
+    method, params = calls[0]
+    assert method == "sendMessage"
+    assert params["message_thread_id"] == 42
+    assert params["reply_parameters"] == {"message_id": 7}
+
+
+async def test_outbox_delete_userbot(hub, chats):
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "delete_id": 99}))
+
+    await process_outbox(hub, client)
+
+    assert client.deleted_msgs == [{"chat_id": chats[0].id, "ids": [99]}]
+    assert list(hub.outbox.glob("*.deleted_99"))
+
+
+async def test_outbox_delete_is_exclusive(hub, chats):
+    """delete_id alongside text/files is a mistake, not a combined action."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "delete_id": 99, "text": "oops"}))
+
+    await process_outbox(hub, client)
+
+    assert client.deleted_msgs == [] and client.sent == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
 async def test_mixed_media_splits_into_homogeneous_albums(hub, chats, tmp_path):
     """Doc + photo in one job crashed live with MediaInvalidError: Telegram albums
     must be homogeneous. One job now goes out as two consecutive albums."""

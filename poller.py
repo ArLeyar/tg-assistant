@@ -23,6 +23,11 @@ Outbox protocol (for whoever drops jobs in):
     {"chat": "<alias>", "text": "...", "reply_to": <id|null>}          reply
     {"chat": "<alias>", "text": "...", "files": ["/abs/path", ...]}    files, text = caption
     {"chat": "<alias>", "edit_id": <id>, "text": "..."}                edit own message
+    {"chat": "<alias>", "delete_id": <id>}                             delete a message
+    {"chat": "<alias>", "text": "...", "topic": <id>}                  post into a forum topic
+
+`topic` is a forum topic id (learned from a <topic:ID> marker in the log); it threads
+the send into that topic and combines with reply_to and files. `delete_id` is exclusive.
 
 Keys only from OUTBOX_KEYS. An unfamiliar key goes to .failed, not "I'll do what I
 think it means": a job with `file` instead of `files` once went out as text only, the
@@ -120,7 +125,7 @@ TRANSIENT = (FloodError, ConnectionError, OSError, asyncio.TimeoutError)
 # poller silently sent text only, the file was lost, and the job got marked
 # delivered, leaving the customer without their document. Silent degradation is worse
 # than crashing: a crash gets fixed, half-finished work ships to a person.
-OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files"}
+OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files", "topic", "delete_id"}
 
 # Telegram albums must be homogeneous: photos/videos cannot share an album with
 # documents (MediaInvalidError, caught live 20.07: a doc + a photo in one job).
@@ -217,6 +222,7 @@ class Hub:
         for c in chats:
             self.log_file(c).touch(exist_ok=True)
         self.names: dict[int, str] = {}
+        self.topics: dict[int, str] = {}  # forum topic id -> title, learned from the log
         self.self_id: int | None = None
         self.children: set = set()  # live transcriber processes, to be killed on stop
         self.skip_until: dict[int, float] = {}  # chat.id -> monotonic time when FloodWait ends
@@ -414,11 +420,33 @@ async def extract_audio(path: Path, hub: Hub) -> Path | None:
     return out if (rc == 0 and out.exists() and out.stat().st_size > 44) else None
 
 
+def topic_of(m) -> int | None:
+    """Forum topic id the message belongs to, or None (General / non-forum chat).
+
+    The Bot API adapter exposes it directly; a telethon message carries it in its
+    reply header (reply_to_top_id for a reply inside a topic, else the topic root as
+    reply_to_msg_id).
+    """
+    tid = getattr(m, "topic_id", None)
+    if tid is not None:
+        return tid
+    r = getattr(m, "reply_to", None)
+    if r is not None and getattr(r, "forum_topic", False):
+        return getattr(r, "reply_to_top_id", None) or getattr(r, "reply_to_msg_id", None)
+    return None
+
+
 async def render(hub: Hub, client: TelegramClient, chat: Chat, m) -> str:
     who = await resolve_name(hub, client, m.sender_id)
     marks = []
-    if m.reply_to_msg_id:
+    topic = topic_of(m)
+    # A bare message in a topic reports the topic root as its reply target; that is not
+    # a reply to anything, so only mark a genuine reply (one that points elsewhere).
+    if m.reply_to_msg_id and m.reply_to_msg_id != topic:
         marks.append(f"[reply_to={m.reply_to_msg_id}]")
+    if topic:
+        name = hub.topics.get(topic)
+        marks.append(f"<topic:{topic}{(' ' + name) if name else ''}>")
     if m.sender_id == hub.self_id:
         marks.append("[OWN]")  # echo of our own send, no need to react to it
 
@@ -447,6 +475,12 @@ async def render(hub: Hub, client: TelegramClient, chat: Chat, m) -> str:
     action = getattr(m, "action", None)
     if action is not None:
         marks.append(f"<action:{type(action).__name__.removeprefix('MessageAction')}>")
+        # A "topic created/edited" event carries the topic title; remember it so later
+        # messages in that topic render <topic:ID name>. The topic id is this service
+        # message's own id (the topic root), consistent across both transports.
+        title = getattr(action, "title", None)
+        if title:
+            hub.topics[m.id] = SERVICE_CHARS.sub("", " ".join(str(title).split()))[:64]
 
     body = m.text or ""
     if m.media:
@@ -640,10 +674,12 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             unknown = set(spec) - OUTBOX_KEYS
             if unknown:
                 raise ValueError(f"unknown keys {sorted(unknown)}; understood: {sorted(OUTBOX_KEYS)}")
-            text = spec["text"]
+            text = spec.get("text") or ""
             files = spec.get("files") or []
             if isinstance(files, str):
                 files = [files]
+            if spec.get("delete_id") and (files or spec.get("edit_id") or spec.get("text")):
+                raise ValueError("delete_id is exclusive: no text/files/edit_id alongside it")
             if len(files) > 10:
                 raise ValueError("more than 10 files in one job; Telegram albums cap at 10, split into several jobs")
             for f in files:
@@ -665,8 +701,26 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
         if hub.retry_after.get(path.name, 0) > asyncio.get_running_loop().time():
             continue  # FloodWait itself told us when it's OK, wait exactly that long
 
+        # Topic threading differs by transport: Bot API has a separate thread id, while
+        # telethon threads a message into a topic through its reply target. So for
+        # telethon a topic with no explicit reply becomes the reply target.
+        is_bot = isinstance(client, BotApi)
+        topic = spec.get("topic")
+        reply_to = spec.get("reply_to")
+
+        def reply_and_topic(first: bool):
+            # Bot API: reply only on the first album, thread id on every send.
+            # telethon: fold topic into reply_to; later albums thread via the topic.
+            if is_bot:
+                return {"reply_to": reply_to if first else None, "topic": topic}
+            return {"reply_to": (reply_to if first else None) or topic}
+
         try:
-            if spec.get("edit_id"):
+            if spec.get("delete_id"):
+                await client.delete_messages(chat.id, [spec["delete_id"]])
+                path.rename(path.with_suffix(f".json.deleted_{spec['delete_id']}"))
+                sent_id = None
+            elif spec.get("edit_id"):
                 await client.edit_message(chat.id, spec["edit_id"], text)
                 path.rename(path.with_suffix(f".json.edited_{spec['edit_id']}"))
                 sent_id = None
@@ -681,14 +735,14 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                     sent = await client.send_file(
                         chat.id, group,
                         caption=(text or None) if i == 0 else None,
-                        reply_to=spec.get("reply_to") if i == 0 else None,
+                        **reply_and_topic(i == 0),
                     )
                     first = sent[0] if isinstance(sent, list) else sent
                     if sent_id is None:
                         sent_id = first.id
                 path.rename(path.with_suffix(f".json.sent_{sent_id}"))
             else:
-                sent = await client.send_message(chat.id, text, reply_to=spec.get("reply_to"))
+                sent = await client.send_message(chat.id, text, **reply_and_topic(True))
                 path.rename(path.with_suffix(f".json.sent_{sent.id}"))
                 sent_id = sent.id
             # Bot API never echoes the bot's own sends back through getUpdates, so
@@ -868,20 +922,24 @@ class BotApi:
 
     # --- the telethon-shaped surface used by process_outbox -------------------------
 
-    async def send_message(self, chat_id: int, text: str, reply_to=None):
+    async def send_message(self, chat_id: int, text: str, reply_to=None, topic=None):
         params = {"chat_id": chat_id, "text": text}
+        if topic:
+            params["message_thread_id"] = topic
         if reply_to:
             params["reply_parameters"] = {"message_id": reply_to}
         r = await self.call("sendMessage", **params)
         return SimpleNamespace(id=r["message_id"])
 
-    async def send_file(self, chat_id: int, files: list, caption=None, reply_to=None):
+    async def send_file(self, chat_id: int, files: list, caption=None, reply_to=None, topic=None):
         """One HTTP call whatever the file count. A per-file loop would resend the
         already-delivered head of the list when a retry follows a mid-batch failure:
         outbound duplicates in a real chat. sendMediaGroup is atomic like telethon's
         album (Telegram caps it at 10; process_outbox enforces that locally)."""
         paths = [Path(f) for f in files]
         params = {"chat_id": chat_id}
+        if topic:
+            params["message_thread_id"] = topic
         if reply_to:
             params["reply_parameters"] = json.dumps({"message_id": reply_to})
         if len(paths) == 1:
@@ -898,6 +956,11 @@ class BotApi:
 
     async def edit_message(self, chat_id: int, message_id: int, text: str):
         await self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
+
+    async def delete_messages(self, chat_id: int, message_ids: list):
+        # telethon-shaped name; Bot API deletes one at a time.
+        for mid in message_ids:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=mid)
 
 
 def _action_stub(kind: str):
@@ -927,6 +990,10 @@ class BotApiMessage:
             p for p in (sender.get("first_name"), sender.get("last_name")) if p)
         reply = msg.get("reply_to_message")
         self.reply_to_msg_id = reply and reply["message_id"]
+        # Forum topic id (None outside a forum / in General). For the topic-creation
+        # message the thread id equals its own message_id, so render's id->name cache
+        # keys the same way on both transports.
+        self.topic_id = msg.get("message_thread_id")
         self.date = datetime.fromtimestamp(msg["date"], tz=timezone.utc)
 
         voice, audio = msg.get("voice"), msg.get("audio")
@@ -964,8 +1031,13 @@ class BotApiMessage:
         else:
             self.forward = None
 
-        found = next((a for a in _BOT_ACTIONS if a in msg), None)
-        self.action = _action_stub("".join(w.capitalize() for w in found.split("_"))) if found else None
+        ftc = msg.get("forum_topic_created") or msg.get("forum_topic_edited")
+        if ftc:
+            self.action = _action_stub("TopicCreate")
+            self.action.title = ftc.get("name")  # render caches topic id -> title
+        else:
+            found = next((a for a in _BOT_ACTIONS if a in msg), None)
+            self.action = _action_stub("".join(w.capitalize() for w in found.split("_"))) if found else None
 
     async def download_media(self, file: str) -> str | None:
         if not self._file_id:

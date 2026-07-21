@@ -20,11 +20,13 @@ class FakeMessage:
     """Minimum set of fields that render() reads."""
 
     def __init__(self, id, text="", sender_id=1, reply_to_msg_id=None,
-                 media=False, voice=False, audio=False, video=False, duration=None):
+                 media=False, voice=False, audio=False, video=False, duration=None,
+                 topic_id=None):
         self.id = id
         self.text = text
         self.sender_id = sender_id
         self.reply_to_msg_id = reply_to_msg_id
+        self.topic_id = topic_id  # forum topic the message sits in (None outside forums)
         self.date = NOW
         # telethon always sets media for voice/audio/video; the fake must
         # replicate that, otherwise the test skips the download/parse branch.
@@ -71,6 +73,7 @@ class FakeClient:
         self.sent: list[dict] = []
         self.files_sent: list[dict] = []
         self.edited: list[dict] = []
+        self.deleted_msgs: list[dict] = []
         self.fail_on_chat: dict[int, Exception] = {}
 
     def iter_messages(self, chat_id, min_id=0, limit=None, reverse=False):
@@ -103,6 +106,9 @@ class FakeClient:
 
     async def edit_message(self, chat_id, message_id, text):
         self.edited.append({"chat_id": chat_id, "message_id": message_id, "text": text})
+
+    async def delete_messages(self, chat_id, message_ids):
+        self.deleted_msgs.append({"chat_id": chat_id, "ids": message_ids})
 
 
 @pytest.fixture

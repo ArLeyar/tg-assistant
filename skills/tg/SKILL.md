@@ -49,6 +49,7 @@ Structure line first, then the body. Markers appear in this order, all optional:
 |---|---|
 | `[OWN]` | echo of a send from this account. Not a new message, do not react. |
 | `[reply_to=N]` | replies to message N |
+| `<topic:N>` / `<topic:N name>` | message is in forum topic N (name shown once learned). To reply in that thread, put `"topic": N` in the outbox job. |
 | `<media:path>` | attachment downloaded — open it, see Attachments |
 | `<media:nothing_to_download>` | poll, link preview or location. Nothing to fetch. |
 | `<media:download_failed>` | fetch failed. Check `var/errors.log`. Content is NOT available. |
@@ -175,8 +176,11 @@ Format:
 | Reply | `{"chat": "<alias>", "text": "...", "reply_to": <id\|null>}` |
 | Send files | `{"chat": "<alias>", "text": "caption", "files": ["/abs/path", ...]}` |
 | Edit your own | `{"chat": "<alias>", "edit_id": <id>, "text": "..."}` |
+| Delete a message | `{"chat": "<alias>", "delete_id": <id>}` (exclusive: nothing else) |
+| Post in a forum topic | add `"topic": <id>` to any send (id from a `<topic:N>` marker) |
 
-Only these keys exist: `chat`, `text`, `reply_to`, `edit_id`, `files`. **An unknown key
+Only these keys exist: `chat`, `text`, `reply_to`, `edit_id`, `files`, `topic`,
+`delete_id`. **An unknown key
 fails the job** — it does not "do the part I understood". A job with `file` (singular)
 once went out as text alone: the file vanished, the job was marked delivered, and the
 customer never got the document. Paths must be absolute and must exist; they are checked
