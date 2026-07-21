@@ -24,3 +24,6 @@ chats.yaml
 
 # Generated launchd plist (built from launchd/com.tg-hub.plist.tmpl by install.py)
 com.tg-hub.plist
+
+# Personal research/notes do not ship with the hub
+docs/research/
