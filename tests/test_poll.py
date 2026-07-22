@@ -1232,3 +1232,73 @@ async def test_bot_pin_event_shows_target(hub, chats):
     line = await render(hub, FakeClient(), chats[0], m)
     assert "<action:PinnedMessage>" in line
     assert "[reply_to=88]" in line
+
+
+async def test_outbox_zero_id_rejected(hub, chats):
+    """Validation is by key presence, not truthiness: pin_id=0 is an invalid id, not
+    'no pin'. A truthiness check let it fall through silently (Codex 22.07)."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "pin_id": 0}))
+
+    await process_outbox(hub, client)
+
+    assert client.pinned == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_two_actions_by_presence(hub, chats):
+    """delete_id + pin_id=0 is two actions. Truthiness would drop pin_id=0 and run the
+    delete; presence-based validation fails the whole job."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "delete_id": 10, "pin_id": 0}))
+
+    await process_outbox(hub, client)
+
+    assert client.deleted_msgs == [], "smuggled a delete past a second, invalid action"
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_react_zero_id_is_not_an_empty_send(hub, chats):
+    """react_id=0 must fail, not fall through to sending an empty message."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "react_id": 0, "reaction": "👍"}))
+
+    await process_outbox(hub, client)
+
+    assert client.sent == [] and client.reactions == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_stray_aux_key_rejected(hub, chats):
+    """'reaction' without react_id (and 'from' without forward_id) is a mistake: before
+    this feature those keys were unknown and rejected; they must stay rejected."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "hi", "reaction": "👍"}))
+    (hub.outbox / "2.json").write_text(json.dumps({"chat": "alpha", "text": "hi", "from": "beta"}))
+
+    await process_outbox(hub, client)
+
+    assert client.sent == [], "stray auxiliary key passed as a plain send"
+    assert len(list(hub.outbox.glob("*.failed"))) == 2
+
+
+async def test_outbox_forward_bot_logs_own(hub, chats):
+    """Bot never re-receives its own forward via getUpdates: the outbox logs it, or the
+    forward vanishes from history and the duplicate check goes blind (Codex 22.07)."""
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+
+    async def fake_call(method, **params):
+        return {"message_id": 555}
+
+    client.call = fake_call
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "beta", "forward_id": 30, "from": "alpha"}))
+
+    await process_outbox(hub, client)
+
+    log = hub.log_file(chats[1]).read_text()
+    assert "id=555" in log and "[OWN]" in log
+    assert "<fwd:alpha id=30>" in log, "bot forward left no trace in the chat log"
+    assert list(hub.outbox.glob("*.forwarded_30"))

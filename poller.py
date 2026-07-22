@@ -711,12 +711,27 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             files = spec.get("files") or []
             if isinstance(files, str):
                 files = [files]
-            pure = [k for k in PURE_ACTION_KEYS if spec.get(k)]
-            if len(pure) + bool(spec.get("edit_id")) > 1:
-                raise ValueError(f"one action per job; got {sorted(pure + (['edit_id'] if spec.get('edit_id') else []))}")
-            if pure and (files or text or spec.get("edit_id")):
+            # Validate by key PRESENCE, not truthiness: a message id of 0 is still an
+            # attempt to act. Truthiness let delete_id=10 + pin_id=0 run the delete and
+            # smuggle a second action, and react_id=0 fall through to an empty send
+            # (Codex review 22.07).
+            actions = [k for k in (*PURE_ACTION_KEYS, "edit_id") if k in spec]
+            if len(actions) > 1:
+                raise ValueError(f"one action per job; got {sorted(actions)}")
+            for k in (*PURE_ACTION_KEYS, "edit_id", "reply_to", "topic"):
+                v = spec.get(k)
+                if k in spec and v is not None and (isinstance(v, bool) or not isinstance(v, int) or v <= 0):
+                    raise ValueError(f"{k} must be a positive integer message id, got {v!r}")
+            # An auxiliary key is meaningless without its verb: a stray 'reaction' or
+            # 'from' on a plain send is a mistake, not a silent no-op.
+            if "reaction" in spec and "react_id" not in spec:
+                raise ValueError("reaction is only valid alongside react_id")
+            if "from" in spec and "forward_id" not in spec:
+                raise ValueError("from is only valid alongside forward_id")
+            pure = [k for k in PURE_ACTION_KEYS if k in spec]
+            if pure and (files or "text" in spec or "edit_id" in spec):
                 raise ValueError(f"{pure[0]} is a pure action: no text/files/edit_id alongside it")
-            if spec.get("forward_id") and hub.by_alias.get(spec.get("from")) is None:
+            if "forward_id" in spec and hub.by_alias.get(spec.get("from")) is None:
                 raise ValueError(f"forward_id needs a configured 'from' alias; got {spec.get('from')!r}; "
                                  f"available: {sorted(hub.by_alias)}")
             if len(files) > 10:
@@ -774,9 +789,18 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                 sent_id = None
             elif spec.get("forward_id"):
                 src = hub.by_alias[spec["from"]]  # existence checked above
-                await client.forward_messages(chat.id, [spec["forward_id"]], src.id)
+                sent = await client.forward_messages(chat.id, [spec["forward_id"]], src.id)
                 path.rename(path.with_suffix(f".json.forwarded_{spec['forward_id']}"))
-                sent_id = None  # no text to echo; the .forwarded_ marker records delivery
+                # Bot mode never re-receives its own forward through getUpdates, so unless
+                # we log it here the forward leaves no trace in the chat history and the
+                # duplicate-handled check goes blind. Userbot re-polls its own forward and
+                # renders it with a <fwd:...> marker, so it needs nothing here.
+                if isinstance(client, BotApi):
+                    first = sent[0] if isinstance(sent, list) else sent
+                    fid = getattr(first, "id", None) or spec["forward_id"]
+                    hub.append_log(chat, f"--- id={fid} chat={chat.alias} {_now()}UTC bot [OWN] "
+                                         f"<fwd:{src.alias} id={spec['forward_id']}>")
+                sent_id = None  # logged above (bot) / re-polled (userbot); skip generic echo
             elif spec.get("edit_id"):
                 await client.edit_message(chat.id, spec["edit_id"], text)
                 path.rename(path.with_suffix(f".json.edited_{spec['edit_id']}"))
