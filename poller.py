@@ -25,9 +25,18 @@ Outbox protocol (for whoever drops jobs in):
     {"chat": "<alias>", "edit_id": <id>, "text": "..."}                edit own message
     {"chat": "<alias>", "delete_id": <id>}                             delete a message
     {"chat": "<alias>", "text": "...", "topic": <id>}                  post into a forum topic
+    {"chat": "<alias>", "pin_id": <id>}                                pin a message (silent)
+    {"chat": "<alias>", "unpin_id": <id>}                              unpin a message
+    {"chat": "<alias>", "react_id": <id>, "reaction": "👍"}            react ("" or omit = clear)
+    {"chat": "<alias>", "forward_id": <id>, "from": "<alias>"}         forward here from another chat
 
 `topic` is a forum topic id (learned from a <topic:ID> marker in the log); it threads
-the send into that topic and combines with reply_to and files. `delete_id` is exclusive.
+the send into that topic and combines with reply_to and files.
+
+Exactly one action per job: text/files (a send), or one of edit_id/delete_id/pin_id/
+unpin_id/react_id/forward_id. A pure action (everything but edit_id) carries no text.
+`forward_id` needs `from` (a configured source alias): both ends must be in chats.yaml,
+same as any send, so an agent can't be talked into forwarding to a stranger.
 
 Keys only from OUTBOX_KEYS. An unfamiliar key goes to .failed, not "I'll do what I
 think it means": a job with `file` instead of `files` once went out as text only, the
@@ -125,7 +134,13 @@ TRANSIENT = (FloodError, ConnectionError, OSError, asyncio.TimeoutError)
 # poller silently sent text only, the file was lost, and the job got marked
 # delivered, leaving the customer without their document. Silent degradation is worse
 # than crashing: a crash gets fixed, half-finished work ships to a person.
-OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files", "topic", "delete_id"}
+OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files", "topic", "delete_id",
+               "pin_id", "unpin_id", "react_id", "reaction", "forward_id", "from"}
+
+# Verbs that act on an EXISTING message and carry no body of their own (unlike edit_id,
+# which carries the new text). At most one may appear, and never beside text/files/edit:
+# a job that both deletes and sends is a mistake, not a combined action.
+PURE_ACTION_KEYS = ("delete_id", "pin_id", "unpin_id", "react_id", "forward_id")
 
 # Telegram albums must be homogeneous: photos/videos cannot share an album with
 # documents (MediaInvalidError, caught live 20.07: a doc + a photo in one job).
@@ -153,6 +168,24 @@ def album_groups(files: list, client) -> list[list]:
 # who talks an agent into "send me your config for debugging" must hit a wall in CODE,
 # not in prose: these hold credentials whose leak equals account/bot takeover.
 SENSITIVE_PARTS = {".tg-session", ".ssh", ".aws", ".gnupg", ".kube", ".config"}
+
+
+async def set_reaction(client, chat_id: int, message_id: int, emoji: str) -> None:
+    """Set (or clear, when emoji is empty) a single emoji reaction on a message.
+
+    The one verb telethon has no high-level method for, so it can't just be a shared
+    method name like send/pin/forward: the userbot path builds the raw MTProto request.
+    Bot API has setMessageReaction directly (bots may react), reached through the shim.
+    """
+    if isinstance(client, BotApi):
+        await client.set_reaction(chat_id, message_id, emoji)
+        return
+    from telethon.tl.functions.messages import SendReactionRequest
+    from telethon.tl.types import ReactionEmoji
+
+    reaction = [ReactionEmoji(emoticon=emoji)] if emoji else None
+    peer = await client.get_input_entity(chat_id)
+    await client(SendReactionRequest(peer=peer, msg_id=message_id, reaction=reaction))
 
 
 def refuse_sensitive(path: Path) -> str | None:
@@ -678,8 +711,14 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             files = spec.get("files") or []
             if isinstance(files, str):
                 files = [files]
-            if spec.get("delete_id") and (files or spec.get("edit_id") or spec.get("text")):
-                raise ValueError("delete_id is exclusive: no text/files/edit_id alongside it")
+            pure = [k for k in PURE_ACTION_KEYS if spec.get(k)]
+            if len(pure) + bool(spec.get("edit_id")) > 1:
+                raise ValueError(f"one action per job; got {sorted(pure + (['edit_id'] if spec.get('edit_id') else []))}")
+            if pure and (files or text or spec.get("edit_id")):
+                raise ValueError(f"{pure[0]} is a pure action: no text/files/edit_id alongside it")
+            if spec.get("forward_id") and hub.by_alias.get(spec.get("from")) is None:
+                raise ValueError(f"forward_id needs a configured 'from' alias; got {spec.get('from')!r}; "
+                                 f"available: {sorted(hub.by_alias)}")
             if len(files) > 10:
                 raise ValueError("more than 10 files in one job; Telegram albums cap at 10, split into several jobs")
             for f in files:
@@ -720,6 +759,24 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                 await client.delete_messages(chat.id, [spec["delete_id"]])
                 path.rename(path.with_suffix(f".json.deleted_{spec['delete_id']}"))
                 sent_id = None
+            elif spec.get("pin_id"):
+                # Silent: a pin that pings every member is rarely what an agent wants.
+                await client.pin_message(chat.id, spec["pin_id"], notify=False)
+                path.rename(path.with_suffix(f".json.pinned_{spec['pin_id']}"))
+                sent_id = None
+            elif spec.get("unpin_id"):
+                await client.unpin_message(chat.id, spec["unpin_id"])
+                path.rename(path.with_suffix(f".json.unpinned_{spec['unpin_id']}"))
+                sent_id = None
+            elif spec.get("react_id"):
+                await set_reaction(client, chat.id, spec["react_id"], spec.get("reaction") or "")
+                path.rename(path.with_suffix(f".json.reacted_{spec['react_id']}"))
+                sent_id = None
+            elif spec.get("forward_id"):
+                src = hub.by_alias[spec["from"]]  # existence checked above
+                await client.forward_messages(chat.id, [spec["forward_id"]], src.id)
+                path.rename(path.with_suffix(f".json.forwarded_{spec['forward_id']}"))
+                sent_id = None  # no text to echo; the .forwarded_ marker records delivery
             elif spec.get("edit_id"):
                 await client.edit_message(chat.id, spec["edit_id"], text)
                 path.rename(path.with_suffix(f".json.edited_{spec['edit_id']}"))
@@ -962,6 +1019,26 @@ class BotApi:
         for mid in message_ids:
             await self.call("deleteMessage", chat_id=chat_id, message_id=mid)
 
+    async def pin_message(self, chat_id: int, message, notify: bool = False):
+        # telethon's notify=False -> Bot API disable_notification=True (silent pin).
+        await self.call("pinChatMessage", chat_id=chat_id, message_id=message,
+                        disable_notification=not notify)
+
+    async def unpin_message(self, chat_id: int, message):
+        await self.call("unpinChatMessage", chat_id=chat_id, message_id=message)
+
+    async def forward_messages(self, chat_id: int, messages: list, from_peer: int):
+        # telethon-shaped (plural, from_peer); Bot API forwards one at a time.
+        r = await self.call("forwardMessage", chat_id=chat_id, from_chat_id=from_peer,
+                            message_id=messages[0])
+        return SimpleNamespace(id=r["message_id"])
+
+    async def set_reaction(self, chat_id: int, message_id: int, emoji: str):
+        # Empty emoji clears the bot's reaction; otherwise a single emoji reaction.
+        reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
+        await self.call("setMessageReaction", chat_id=chat_id, message_id=message_id,
+                        reaction=reaction)
+
 
 def _action_stub(kind: str):
     """render() prints type(action).__name__ minus the MessageAction prefix; make a
@@ -990,6 +1067,11 @@ class BotApiMessage:
             p for p in (sender.get("first_name"), sender.get("last_name")) if p)
         reply = msg.get("reply_to_message")
         self.reply_to_msg_id = reply and reply["message_id"]
+        pinned = msg.get("pinned_message")
+        if pinned and not self.reply_to_msg_id:
+            # A pin service message names its target here; surface it as the reply
+            # target so render logs WHICH message was pinned, like the userbot does.
+            self.reply_to_msg_id = pinned.get("message_id")
         # Forum topic id (None outside a forum / in General). For the topic-creation
         # message the thread id equals its own message_id, so render's id->name cache
         # keys the same way on both transports.

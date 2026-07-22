@@ -176,11 +176,18 @@ Format:
 | Reply | `{"chat": "<alias>", "text": "...", "reply_to": <id\|null>}` |
 | Send files | `{"chat": "<alias>", "text": "caption", "files": ["/abs/path", ...]}` |
 | Edit your own | `{"chat": "<alias>", "edit_id": <id>, "text": "..."}` |
-| Delete a message | `{"chat": "<alias>", "delete_id": <id>}` (exclusive: nothing else) |
+| Delete a message | `{"chat": "<alias>", "delete_id": <id>}` |
+| Pin / unpin | `{"chat": "<alias>", "pin_id": <id>}` / `{"chat": "<alias>", "unpin_id": <id>}` (pin is silent) |
+| React | `{"chat": "<alias>", "react_id": <id>, "reaction": "👍"}` (`""` or omit `reaction` = clear) |
+| Forward here | `{"chat": "<dest>", "forward_id": <id>, "from": "<source alias>"}` (both must be configured chats) |
 | Post in a forum topic | add `"topic": <id>` to any send (id from a `<topic:N>` marker) |
 
+One action per job. `text`/`files` is a send; `edit_id` edits; the rest
+(`delete_id`, `pin_id`, `unpin_id`, `react_id`, `forward_id`) are pure actions that carry
+no text. Combining two actions, or putting text beside a pure action, fails the job.
+
 Only these keys exist: `chat`, `text`, `reply_to`, `edit_id`, `files`, `topic`,
-`delete_id`. **An unknown key
+`delete_id`, `pin_id`, `unpin_id`, `react_id`, `reaction`, `forward_id`, `from`. **An unknown key
 fails the job** — it does not "do the part I understood". A job with `file` (singular)
 once went out as text alone: the file vanished, the job was marked delivered, and the
 customer never got the document. Paths must be absolute and must exist; they are checked
@@ -191,8 +198,10 @@ caption and reply ride on the first). Max 10 files per job.
 
 Outcome:
 
-- `*.sent_<id>` / `*.edited_<id>` — delivered.
-- `*.failed` — unparseable JSON or unknown alias. **Not delivered.**
+- `*.sent_<id>` / `*.edited_<id>` / `*.deleted_<id>` / `*.pinned_<id>` / `*.unpinned_<id>`
+  / `*.reacted_<id>` / `*.forwarded_<id>` — delivered.
+- `*.failed` — unparseable JSON, unknown alias, or an invalid combination (two actions,
+  text beside a pure action, unknown `from`). **Not delivered.**
 - still `*.json` — the send has not gone through yet (no connection). It is never
   dropped; it retries until it succeeds.
 

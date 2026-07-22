@@ -74,6 +74,10 @@ class FakeClient:
         self.files_sent: list[dict] = []
         self.edited: list[dict] = []
         self.deleted_msgs: list[dict] = []
+        self.pinned: list[dict] = []
+        self.unpinned: list[dict] = []
+        self.forwarded: list[dict] = []
+        self.reactions: list = []  # raw SendReactionRequest objects
         self.fail_on_chat: dict[int, Exception] = {}
 
     def iter_messages(self, chat_id, min_id=0, limit=None, reverse=False):
@@ -109,6 +113,23 @@ class FakeClient:
 
     async def delete_messages(self, chat_id, message_ids):
         self.deleted_msgs.append({"chat_id": chat_id, "ids": message_ids})
+
+    async def pin_message(self, chat_id, message, notify=False):
+        self.pinned.append({"chat_id": chat_id, "id": message, "notify": notify})
+
+    async def unpin_message(self, chat_id, message):
+        self.unpinned.append({"chat_id": chat_id, "id": message})
+
+    async def forward_messages(self, chat_id, messages, from_peer):
+        self.forwarded.append({"chat_id": chat_id, "ids": messages, "from": from_peer})
+        return [FakeMessage(id=9003)]
+
+    async def get_input_entity(self, chat_id):
+        return chat_id
+
+    async def __call__(self, request):
+        # The userbot reaction path sends a raw SendReactionRequest through the client.
+        self.reactions.append(request)
 
 
 @pytest.fixture

@@ -1079,3 +1079,156 @@ async def test_edit_with_files_rejected(hub, chats, tmp_path):
 
     assert client.edited == []
     assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_pin_userbot(hub, chats):
+    """pin_id pins the target; silent by default so it doesn't ping every member."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "pin_id": 77}))
+
+    await process_outbox(hub, client)
+
+    assert client.pinned == [{"chat_id": chats[0].id, "id": 77, "notify": False}]
+    assert client.sent == []
+    assert list(hub.outbox.glob("*.pinned_77"))
+
+
+async def test_outbox_unpin_userbot(hub, chats):
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "unpin_id": 77}))
+
+    await process_outbox(hub, client)
+
+    assert client.unpinned == [{"chat_id": chats[0].id, "id": 77}]
+    assert list(hub.outbox.glob("*.unpinned_77"))
+
+
+async def test_outbox_react_userbot(hub, chats):
+    """react_id sets a single emoji reaction via the raw MTProto request (no high-level
+    telethon method exists for it)."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "react_id": 5, "reaction": "👍"}))
+
+    await process_outbox(hub, client)
+
+    assert len(client.reactions) == 1
+    req = client.reactions[0]
+    assert req.msg_id == 5
+    assert req.reaction[0].emoticon == "👍"
+    assert list(hub.outbox.glob("*.reacted_5"))
+
+
+async def test_outbox_react_clear_userbot(hub, chats):
+    """An empty reaction clears reactions rather than setting one (reaction=None)."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "react_id": 5, "reaction": ""}))
+
+    await process_outbox(hub, client)
+
+    assert client.reactions[0].reaction is None, "empty emoji must clear, not set"
+    assert list(hub.outbox.glob("*.reacted_5"))
+
+
+async def test_outbox_forward_userbot(hub, chats):
+    """forward_id brings a message from one configured chat into another."""
+    alpha, beta = chats
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "beta", "forward_id": 30, "from": "alpha"}))
+
+    await process_outbox(hub, client)
+
+    assert client.forwarded == [{"chat_id": beta.id, "ids": [30], "from": alpha.id}]
+    assert list(hub.outbox.glob("*.forwarded_30"))
+
+
+async def test_outbox_forward_unknown_source_fails(hub, chats):
+    """A 'from' that isn't a configured chat is a permanent error: fail loudly, don't
+    forward from a stranger."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "forward_id": 30, "from": "nowhere"}))
+
+    await process_outbox(hub, client)
+
+    assert client.forwarded == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_pure_action_rejects_text(hub, chats):
+    """A pure action (pin/unpin/react/delete/forward) carries no text: text beside it is
+    a mistake, not a combined action."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "pin_id": 5, "text": "oops"}))
+
+    await process_outbox(hub, client)
+
+    assert client.pinned == [] and client.sent == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_two_actions_rejected(hub, chats):
+    """One action per job: delete + pin together is ambiguous, fail loudly."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "delete_id": 1, "pin_id": 2}))
+
+    await process_outbox(hub, client)
+
+    assert client.deleted_msgs == [] and client.pinned == []
+    assert list(hub.outbox.glob("*.failed"))
+
+
+async def test_outbox_pin_bot(hub, chats):
+    """Bot API pins via pinChatMessage; silent maps to disable_notification=True."""
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+    calls = []
+
+    async def fake_call(method, **params):
+        calls.append((method, params))
+        return {}
+
+    client.call = fake_call
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "pin_id": 77}))
+
+    await process_outbox(hub, client)
+
+    assert calls[0][0] == "pinChatMessage"
+    assert calls[0][1] == {"chat_id": chats[0].id, "message_id": 77, "disable_notification": True}
+    assert list(hub.outbox.glob("*.pinned_77"))
+
+
+async def test_outbox_react_bot(hub, chats):
+    """Bot API reacts via setMessageReaction with the emoji shaped as Telegram wants."""
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+    calls = []
+
+    async def fake_call(method, **params):
+        calls.append((method, params))
+        return {}
+
+    client.call = fake_call
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "react_id": 9, "reaction": "🔥"}))
+
+    await process_outbox(hub, client)
+
+    assert calls[0][0] == "setMessageReaction"
+    assert calls[0][1]["reaction"] == [{"type": "emoji", "emoji": "🔥"}]
+
+
+async def test_bot_pin_event_shows_target(hub, chats):
+    """A bot 'pinned_message' service event surfaces WHICH message was pinned, matching
+    the userbot (which shows it via reply_to)."""
+    from poller import BotApiMessage
+
+    m = BotApiMessage({"message_id": 100, "date": 1752770000, "chat": {"id": 1},
+                       "from": {"id": 7, "first_name": "John"},
+                       "pinned_message": {"message_id": 88, "date": 1752769000,
+                                          "chat": {"id": 1}}}, api=None)
+    assert m.reply_to_msg_id == 88
+    line = await render(hub, FakeClient(), chats[0], m)
+    assert "<action:PinnedMessage>" in line
+    assert "[reply_to=88]" in line
