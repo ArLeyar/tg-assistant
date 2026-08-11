@@ -1302,3 +1302,29 @@ async def test_outbox_forward_bot_logs_own(hub, chats):
     assert "id=555" in log and "[OWN]" in log
     assert "<fwd:alpha id=30>" in log, "bot forward left no trace in the chat log"
     assert list(hub.outbox.glob("*.forwarded_30"))
+
+
+async def test_bot_text_markdown_fallback():
+    """Markdown first so [text](url) renders; drop parse_mode only on a parse error,
+    re-raise everything else (a stuck outbox job retries every 5s forever)."""
+    from poller import BotApi, BotApiError
+
+    client = BotApi("t0ken")
+    calls = []
+
+    async def fake_call(method, **params):
+        calls.append(params.get("parse_mode"))
+        if len(calls) == 1:
+            raise BotApiError("sendMessage: Bad Request: can't parse entities: ...")
+        return {"message_id": 1}
+
+    client.call = fake_call
+    assert await client.call_text_with_markdown_fallback("sendMessage", text="a_b") == {"message_id": 1}
+    assert calls == ["Markdown", None]
+
+    async def flood_call(method, **params):
+        raise BotApiError("sendMessage: Bad Request: chat not found")
+
+    client.call = flood_call
+    with pytest.raises(BotApiError):
+        await client.call_text_with_markdown_fallback("sendMessage", text="x")
