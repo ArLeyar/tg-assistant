@@ -953,6 +953,30 @@ class BotApi:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._call_sync, method, http_timeout, files, params)
 
+    async def call_text_with_markdown_fallback(self, method: str, **params):
+        """sendMessage/editMessageText only: request Markdown formatting so
+        `[text](url)` actually renders (fleet CLAUDE.md, 11.08 — confirmed live that
+        bot-mode sends without parse_mode do not parse markup at all, and that this
+        already broke the pre-existing amoCRM-lead-link convention in real sends).
+
+        Telegram's legacy Markdown parser 400s the WHOLE call on ordinary prose that
+        happens to contain an unescaped special character (a lone '_', an unmatched
+        '*') — real chat text, not a hypothetical. process_outbox's own except
+        Exception on this class of failure leaves the job stuck in the outbox
+        retried every 5s forever ("a lost message is not [cheap]", same file, a few
+        hundred lines down) — silent, permanent non-delivery, worse than the
+        no-formatting status quo this is meant to fix. So: try Markdown first: retry
+        the IDENTICAL call with parse_mode dropped only on that specific failure
+        (Telegram's own wording is "can't parse entities: ..."), never on anything
+        else — a real send failure (flood, network, unknown chat) must still surface
+        exactly as it did before this method existed."""
+        try:
+            return await self.call(method, parse_mode="Markdown", **params)
+        except BotApiError as e:
+            if "can't parse entities" in str(e).lower():
+                return await self.call(method, **params)
+            raise
+
     def _call_sync(self, method: str, http_timeout: int, files: dict[str, Path] | None, params: dict):
         url = f"{API_BASE}/bot{self._token}/{method}"
         if files:
@@ -1009,7 +1033,7 @@ class BotApi:
             params["message_thread_id"] = topic
         if reply_to:
             params["reply_parameters"] = {"message_id": reply_to}
-        r = await self.call("sendMessage", **params)
+        r = await self.call_text_with_markdown_fallback("sendMessage", **params)
         return SimpleNamespace(id=r["message_id"])
 
     async def send_file(self, chat_id: int, files: list, caption=None, reply_to=None, topic=None):
@@ -1036,7 +1060,8 @@ class BotApi:
         return [SimpleNamespace(id=m["message_id"]) for m in r]
 
     async def edit_message(self, chat_id: int, message_id: int, text: str):
-        await self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
+        await self.call_text_with_markdown_fallback("editMessageText", chat_id=chat_id,
+                                                     message_id=message_id, text=text)
 
     async def delete_messages(self, chat_id: int, message_ids: list):
         # telethon-shaped name; Bot API deletes one at a time.
