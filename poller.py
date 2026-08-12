@@ -78,10 +78,11 @@ from telethon.errors import FloodError, FloodWaitError
 ENV_FILE = Path.home() / ".tg-session" / ".env"
 TRANSCRIBE_TIMEOUT = 300  # sec; longer counts as stuck and gets killed
 
-# Deps injected for the local transcribe skill (Apple MLX whisper). A custom script set
-# via TG_TRANSCRIBE_SCRIPT declares its own deps (PEP 723 / shebang), so nothing is added.
+# Every transcribe script — the local skill included — declares its own deps (PEP 723 /
+# shebang), so nothing is injected here and uv reads the header. The skill's header is
+# platform-gated (mlx on Apple Silicon, faster-whisper elsewhere); a hardcoded list would
+# pin the Apple set on every machine and leave a Linux box with no working engine.
 _LOCAL_TRANSCRIBE = Path.home() / ".claude" / "skills" / "transcribe" / "scripts" / "transcribe.py"
-_LOCAL_TRANSCRIBE_DEPS = ["--with", "mlx-whisper", "--with", "silero-vad", "--with", "torch", "--with", "numpy"]
 
 
 def transcribe_script() -> tuple[Path | None, list[str]]:
@@ -94,7 +95,7 @@ def transcribe_script() -> tuple[Path | None, list[str]]:
     env = os.environ.get("TG_TRANSCRIBE_SCRIPT")
     if env:
         return Path(env), []
-    return (_LOCAL_TRANSCRIBE, _LOCAL_TRANSCRIBE_DEPS) if _LOCAL_TRANSCRIBE.exists() else (None, [])
+    return (_LOCAL_TRANSCRIBE, []) if _LOCAL_TRANSCRIBE.exists() else (None, [])
 
 # Otherwise the agent sees a video as a single icon. Framegrabs + audio transcription
 # make it readable: one frame every FRAME_EVERY seconds (not every frame, otherwise
