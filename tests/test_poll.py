@@ -1447,9 +1447,11 @@ GO = "clip:7:go:ab12cd34"
 
 def _sent(hub, chats, msg_id=55, data=(GO,)):
     """The hub sent these buttons under this message earlier."""
-    from poller import remember_buttons
+    from poller import _buttons_file
 
-    remember_buttons(hub, chats[0], msg_id, [[{"text": "x", "callback_data": d} for d in data]])
+    target = _buttons_file(hub, chats[0], msg_id)
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(json.dumps(list(data)))
 
 
 async def _run(hub, batches):
@@ -1618,25 +1620,41 @@ async def test_press_during_an_in_flight_send_waits_for_the_registry(hub, chats)
     assert "<button:clip:7:go:ab12cd34>" in hub.log_file(chats[0]).read_text()
 
 
-async def test_buttons_registry_survives_a_restart_and_a_failed_rename(hub, chats, tmp_path, monkeypatch):
+async def test_buttons_registry_survives_a_failed_rename_and_a_restart_before_the_retry(hub, chats, monkeypatch):
     import poller
 
-    client, _ = _bot_with_calls()
+    client, calls = _bot_with_calls()
     (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
     real_replace = os.replace
     monkeypatch.setattr(poller.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk")))
     await process_outbox(hub, client)
 
     assert (hub.outbox / "1.json.sent_55").exists(), "a storage hiccup must not resend the message"
-    assert await poller.sent_buttons(hub, chats[0], 55), "memory must cover the unsaved registry"
+    assert GO in await poller.sent_buttons(hub, chats[0], 55), "memory must cover the unbound registry"
     assert not (hub.state / "buttons" / "111.55.json").exists()
 
+    # The process dies here: memory is gone, only the staged file and the delivered job remain.
     monkeypatch.setattr(poller.os, "replace", real_replace)
-    await process_outbox(hub, client)  # the next tick retries the rename, sends nothing
-    assert (hub.state / "buttons" / "111.55.json").exists()
+    fresh = poller.Hub(hub.base, chats)
+    fresh.self_id = hub.self_id
+    await process_outbox(fresh, client)
 
-    fresh = poller.Hub(hub.base, chats)  # a restarted process has no memory of the send
+    assert len(calls) == 1, "recovery must not resend"
     assert GO in await poller.sent_buttons(fresh, chats[0], 55)
+    assert not list((hub.state / "buttons").glob("pending.*"))
+
+
+async def test_staged_buttons_wait_for_a_queued_job_and_go_with_a_vanished_one(hub, chats):
+    import poller
+
+    poller.stage_buttons(hub, "queued.json", [[{"text": "x", "callback_data": GO}]])
+    poller.stage_buttons(hub, "gone.json", [[{"text": "x", "callback_data": GO}]])
+    (hub.outbox / "queued.json").write_text("{}")
+
+    poller.flush_buttons(hub)
+
+    left = sorted(p.name for p in (hub.state / "buttons").iterdir())
+    assert left == ["pending.queued.json"]
 
 
 async def test_outbox_does_not_send_buttons_it_cannot_record(hub, chats, monkeypatch):
@@ -1656,7 +1674,6 @@ async def test_registry_read_blip_does_not_unverify_a_real_press(hub, chats, mon
     import poller
 
     _sent(hub, chats)
-    hub.buttons_mem.clear()  # as after a restart: the file is the only source
     real = poller.Path.read_text
     fails = {"n": 1}
 

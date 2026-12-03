@@ -308,7 +308,6 @@ class Hub:
         self.last_ok: float = 0.0  # monotonic time of the last successful Telegram response
         # Inline buttons this process sent: (chat id, message id) -> callback data.
         self.buttons_mem: dict[tuple[int, int], set[str]] = {}
-        self.buttons_unsaved: dict[tuple[int, int], Path] = {}  # staged file still to be renamed
         self.buttons_lock = asyncio.Lock()  # a send with buttons vs. verifying a press
 
     def log_once(self, key: str, context: str) -> None:
@@ -834,7 +833,7 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
         keyboard = {"buttons": buttons} if buttons else {}
         if buttons:
             try:
-                staged = stage_buttons(hub, path.name, buttons)
+                stage_buttons(hub, path.name, buttons)
             except OSError:
                 # Nothing was sent: the job stays queued and is retried like a send failure.
                 hub.log_once(f"outbox-stuck:{path.name}", f"outbox {path.name}: cannot record its buttons")
@@ -893,12 +892,12 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                     if sent_id is None:
                         sent_id = first.id
                 if buttons:
-                    remember_buttons(hub, chat, sent_id, buttons, staged)
+                    remember_buttons(hub, chat, sent_id, buttons)
                 path.rename(path.with_suffix(f".json.sent_{sent_id}"))
             else:
                 sent = await client.send_message(chat.id, text, **reply_and_topic(True), **keyboard)
                 if buttons:
-                    remember_buttons(hub, chat, sent.id, buttons, staged)
+                    remember_buttons(hub, chat, sent.id, buttons)
                 path.rename(path.with_suffix(f".json.sent_{sent.id}"))
                 sent_id = sent.id
             # Bot API never echoes the bot's own sends back through getUpdates, so
@@ -907,6 +906,8 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             # its own echo arrives through polling and would double-log.
             if sent_id is not None and isinstance(client, BotApi):
                 marks = f" <buttons:{sum(len(r) for r in buttons)}>" if buttons else ""
+                if buttons:
+                    flush_buttons(hub)
                 hub.append_log(chat, f"--- id={sent_id} chat={chat.alias} {_now()}UTC bot [OWN]{marks}\n"
                                      + quote_body(text))
             hub.retry_after.pop(path.name, None)
@@ -1296,6 +1297,13 @@ def _buttons_file(hub: Hub, chat: Chat, message_id: int) -> Path:
     return hub.state / "buttons" / f"{chat.id}.{message_id}.json"
 
 
+def _write_synced(path: Path, text: str) -> None:
+    with path.open("w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def stage_buttons(hub: Hub, job: str, buttons: list[list[dict]]) -> Path:
     """Write the callback data of a job to disk BEFORE the send.
 
@@ -1303,41 +1311,55 @@ def stage_buttons(hub: Hub, job: str, buttons: list[list[dict]]) -> Path:
     the message it names: a modified client can send any string. The press record
     carries the data only when this hub sent exactly that data under exactly that
     message, so the record of what was sent must not be losable. Written first, a
-    full disk fails the job before anything reaches the chat; after the send only a
-    rename is left (remember_buttons).
+    full disk fails the job before anything reaches the chat. After the send the
+    file only has to be renamed to its message id, and everything that rename needs
+    is on disk: this file and the delivered job `<job>.sent_<id>` (flush_buttons).
     """
     folder = hub.state / "buttons"
     folder.mkdir(exist_ok=True)
     staged = folder / f"pending.{job}"
-    with staged.open("w") as f:
-        f.write(json.dumps(sorted({b["callback_data"] for row in buttons for b in row})))
-        f.flush()
-        os.fsync(f.fileno())
+    _write_synced(staged, json.dumps(sorted({b["callback_data"] for row in buttons for b in row})))
     return staged
 
 
-def remember_buttons(hub: Hub, chat: Chat, message_id: int, buttons: list[list[dict]],
-                     staged: Path | None = None) -> None:
-    """Bind the sent callback data to the message id Telegram returned.
-
-    Memory first, so presses verify even if the rename below fails; a failed rename
-    is retried on every outbox tick (flush_buttons) instead of resending the message.
-    """
+def remember_buttons(hub: Hub, chat: Chat, message_id: int, buttons: list[list[dict]]) -> None:
+    """Register sent callback data in memory, so presses verify at once even while
+    the on-disk binding is still pending."""
     hub.buttons_mem[(chat.id, message_id)] = {b["callback_data"] for row in buttons for b in row}
-    hub.buttons_unsaved[(chat.id, message_id)] = staged or stage_buttons(hub, f"{chat.id}.{message_id}", buttons)
-    flush_buttons(hub)
 
 
 def flush_buttons(hub: Hub) -> None:
-    for (chat_id, message_id), staged in list(hub.buttons_unsaved.items()):
+    """Bind every staged file whose job has been delivered to that job's message id.
+
+    Works from disk alone, so it also finishes what a previous process left behind
+    (rename failed, or the process died between the send and the rename). A staged
+    file whose job is still queued waits; one whose job is gone is dropped.
+    """
+    folder = hub.state / "buttons"
+    for staged in sorted(folder.glob("pending.*")) if folder.is_dir() else []:
+        job = staged.name[len("pending."):]
         try:
-            os.replace(staged, hub.state / "buttons" / f"{chat_id}.{message_id}.json")
-        except OSError:
-            hub.log_once(f"buttons-unsaved:{chat_id}.{message_id}",
-                         f"buttons of chat {chat_id} id={message_id} not stored yet, retrying")
-            continue
-        del hub.buttons_unsaved[(chat_id, message_id)]
-        hub.logged.discard(f"buttons-unsaved:{chat_id}.{message_id}")
+            if (hub.outbox / job).exists():
+                continue  # not sent yet
+            ids = []
+            for done in hub.outbox.iterdir():
+                head, sep, tail = done.name.rpartition(".sent_")
+                if sep and head == job and tail.isdigit():
+                    ids.append((int(tail), done))
+            if not ids:
+                staged.unlink()
+                continue
+            # Outbox names are unique per job; should one ever repeat, the newest
+            # message (ids only grow within a chat) is the one this file belongs to.
+            message_id, done = max(ids)
+            chat = hub.by_alias.get(json.loads(done.read_text()).get("chat"))
+            if chat is None:
+                staged.unlink()
+                continue
+            os.replace(staged, _buttons_file(hub, chat, message_id))
+            hub.logged.discard(f"buttons-unsaved:{job}")
+        except (OSError, ValueError, AttributeError):
+            hub.log_once(f"buttons-unsaved:{job}", f"buttons of outbox job {job} not bound to their message yet, retrying")
 
 
 async def sent_buttons(hub: Hub, chat: Chat, message_id: int) -> set[str]:
