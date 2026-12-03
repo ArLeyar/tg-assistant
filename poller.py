@@ -43,10 +43,13 @@ same as any send, so an agent can't be talked into forwarding to a stranger.
 rows of {"text", "data"}, data limited to [A-Za-z0-9:_-]{1,64}. A press never arrives as
 a message; it is written to the chat log as its own record:
 
-    --- press id=<message with the buttons> chat=<alias> <date>UTC <who> <topic:N> <button:DATA> <query:ID>
+    --- press id=<message with the buttons> chat=<alias> <date>UTC <who> <uid:N> <topic:N> <button:DATA> <query:ID>
 
 The header starts with `--- press`, never `--- id=`, so a press cannot be confused with
 something a person wrote, and a person cannot type one (bodies are fenced with `| `).
+DATA is printed only when this hub sent a button with that data under that message;
+anything else (a modified client can send any string) reads <button:unverified>.
+<uid:N> is the presser's account id: a display name is not an identity.
 [OWN] marks a press attributed to this bot, [BOT] one from any bot: neither is a human.
 
 Keys only from OUTBOX_KEYS. An unfamiliar key goes to .failed, not "I'll do what I
@@ -67,6 +70,7 @@ goes out once the connection is back.
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -885,7 +889,15 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             # the skill's duplicate-reply check is blind. Userbot mode skips this:
             # its own echo arrives through polling and would double-log.
             if sent_id is not None and isinstance(client, BotApi):
-                marks = f" <buttons:{sum(len(r) for r in buttons)}>" if buttons else ""
+                marks = ""
+                if buttons:
+                    marks = f" <buttons:{sum(len(r) for r in buttons)}>"
+                    try:
+                        remember_buttons(hub, chat, sent_id, buttons)
+                    except OSError:
+                        # The message is out and cannot be unsent; its presses will
+                        # read as unverified. Say so instead of failing the job.
+                        hub.log_error(f"buttons of {chat.alias} id={sent_id} not stored: presses will be unverified")
                 hub.append_log(chat, f"--- id={sent_id} chat={chat.alias} {_now()}UTC bot [OWN]{marks}\n"
                                      + quote_body(text))
             hub.retry_after.pop(path.name, None)
@@ -1268,23 +1280,55 @@ def _write_offset(hub: Hub, value: int) -> None:
         os.close(fd)
 
 
+def _buttons_file(hub: Hub, chat: Chat, message_id: int) -> Path:
+    return hub.state / "buttons" / f"{chat.id}.{message_id}.json"
+
+
+def remember_buttons(hub: Hub, chat: Chat, message_id: int, buttons: list[list[dict]]) -> None:
+    """Persist which callback data went out under which message.
+
+    Telegram does not promise that the data in a callback_query matches a button on
+    the message it names: a modified client can send any string. The press record
+    carries the data only when it is one of the values stored here.
+    """
+    target = _buttons_file(hub, chat, message_id)
+    target.parent.mkdir(exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted({b["callback_data"] for row in buttons for b in row})))
+    os.replace(tmp, target)
+
+
+def sent_buttons(hub: Hub, chat: Chat, message_id: int) -> set[str]:
+    try:
+        return set(json.loads(_buttons_file(hub, chat, message_id).read_text()))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+QUERY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def press_line(hub: Hub, chat: Chat, q: dict) -> str | None:
     """Service line for one button press, or None when the update names no message.
 
     Everything here is external data on an UNFENCED line: the name goes through the
-    same SERVICE_CHARS strip as a message author, the data through BUTTON_DATA, and
-    ids through int(). A press whose data fails the grammar is still recorded (the
-    fact of the press matters), with the data replaced by `invalid`.
+    same SERVICE_CHARS strip as a message author, ids through int(), and the data is
+    printed only when this hub itself sent a button with exactly that data under
+    exactly that message. Anything else is still recorded (the fact of the press
+    matters) as `<button:unverified>`. A display name is not an identity: two accounts
+    may share one, so the numeric sender id rides along as <uid:N>.
     """
     msg = q.get("message") or {}
-    if "message_id" not in msg:
+    card = msg.get("message_id")
+    if isinstance(card, bool) or not isinstance(card, int):
         return None  # inline-mode press or a message too old for Telegram to attach
-    card = int(msg["message_id"])
     who = q.get("from") or {}
     uid = who.get("id")
-    name = " ".join(p for p in (who.get("first_name"), who.get("last_name")) if p)
+    if isinstance(uid, bool) or not isinstance(uid, int):
+        uid = 0
+    name = " ".join(str(p) for p in (who.get("first_name"), who.get("last_name")) if p)
     name = SERVICE_CHARS.sub("", " ".join(name.split()))[:64] or str(uid or "?")
-    marks = []
+    marks = [f"<uid:{uid}>"]
     topic = msg.get("message_thread_id")
     if isinstance(topic, int) and not isinstance(topic, bool):
         title = hub.topics.get(topic)
@@ -1294,31 +1338,38 @@ def press_line(hub: Hub, chat: Chat, q: dict) -> str | None:
     if who.get("is_bot"):
         marks.append("[BOT]")
     data = q.get("data")
-    ok = isinstance(data, str) and BUTTON_DATA.fullmatch(data)
-    marks.append(f"<button:{data if ok else 'invalid'}>")
+    ok = isinstance(data, str) and BUTTON_DATA.fullmatch(data) and data in sent_buttons(hub, chat, card)
+    marks.append(f"<button:{data if ok else 'unverified'}>")
+    # The id is an opaque string by Telegram's contract. Keep it when it is already
+    # line-safe; otherwise a digest, so two different ids never collapse into one.
     qid = str(q.get("id") or "")
-    marks.append(f"<query:{qid if qid.isdigit() else '0'}>")
+    if not QUERY_ID.fullmatch(qid):
+        qid = "h" + hashlib.sha256(qid.encode()).hexdigest()[:32]
+    marks.append(f"<query:{qid}>")
     return f"--- press id={card} chat={chat.alias} {_now()}UTC {name} " + " ".join(marks)
 
 
-async def record_press(hub: Hub, api: BotApi, by_id: dict, q: dict) -> None:
+async def record_press(hub: Hub, api: BotApi, by_id: dict, q) -> None:
     """Write a press into the chat log, then tell Telegram it was received.
 
-    The record is the product; the answer only stops the spinner on the presser's
-    button, so its failure is ignored (a query older than a few minutes cannot be
-    answered at all, and that must not stall the offset). A transient failure is
-    swallowed too: re-raising would redeliver the update and log the press twice.
+    Reading the update sits inside the guard: a shape this code chokes on must not
+    escape before the offset advances, or the same poison update would be replayed
+    forever and monitoring would die for every chat. The log write sits outside it:
+    a failed write stays retryable through redelivery. The answer only stops the
+    spinner on the presser's button, so its failure is ignored (a query older than a
+    few minutes cannot be answered at all).
     """
-    chat = by_id.get(((q.get("message") or {}).get("chat") or {}).get("id"))
+    chat = line = qid = None
     try:
+        qid = q.get("id")
+        chat = by_id.get(q["message"]["chat"]["id"])
         line = press_line(hub, chat, q) if chat else None
     except Exception:
         hub.log_error("press: unreadable callback_query")
-        line = None
     if line:
         hub.append_log(chat, line)
     with suppress(Exception):
-        await api.call("answerCallbackQuery", callback_query_id=q.get("id"),
+        await api.call("answerCallbackQuery", callback_query_id=qid,
                        **({"text": "✓"} if line else {}))
 
 

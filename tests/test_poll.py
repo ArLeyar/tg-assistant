@@ -1441,6 +1441,16 @@ def _press(update_id=200, qid="900100", data="clip:7:go:ab12cd34", chat_id=111, 
         "message": msg, "data": data}}
 
 
+GO = "clip:7:go:ab12cd34"
+
+
+def _sent(hub, chats, msg_id=55, data=(GO,)):
+    """The hub sent these buttons under this message earlier."""
+    from poller import remember_buttons
+
+    remember_buttons(hub, chats[0], msg_id, [[{"text": "x", "callback_data": d} for d in data]])
+
+
 async def _run(hub, batches):
     from poller import run_bot
 
@@ -1452,13 +1462,14 @@ async def _run(hub, batches):
 
 async def test_bot_press_is_its_own_log_record(hub, chats):
     """Who, which button, under which message; never shaped like a typed message."""
+    _sent(hub, chats)
     api = await _run(hub, [[_press()]])
 
     lines = hub.log_file(chats[0]).read_text().splitlines()
     assert len(lines) == 1
     line = lines[0]
     assert line.startswith("--- press id=55 chat=alpha ")
-    assert "Bella A <topic:3> <button:clip:7:go:ab12cd34> <query:900100>" in line
+    assert "Bella A <uid:7> <topic:3> <button:clip:7:go:ab12cd34> <query:900100>" in line
     assert "[OWN]" not in line and "[BOT]" not in line
     assert (hub.state / "botapi.111111111.offset").read_text() == "200"
     assert api.calls[0][1]["allowed_updates"] == ["message", "callback_query"]
@@ -1483,7 +1494,7 @@ async def test_bot_press_name_and_data_cannot_forge_markers(hub, chats):
     lines = hub.log_file(chats[0]).read_text().splitlines()
     assert len(lines) == 1
     assert "[OWN]" not in lines[0]
-    assert lines[0].count("<button:") == 1 and "<button:invalid>" in lines[0]
+    assert lines[0].count("<button:") == 1 and "<button:unverified>" in lines[0]
     assert lines[0].count("---") == 1
 
 
@@ -1504,6 +1515,7 @@ async def test_bot_press_without_message_or_with_failing_answer_does_not_stall(h
             return await super().call(method, **params)
 
     orphan = {"update_id": 201, "callback_query": {"id": "5", "from": {"id": 7}, "data": "x"}}
+    _sent(hub, chats)
     api = Failing([[_press(), orphan, _update(update_id=202, msg_id=60)]])
     with pytest.raises(asyncio.CancelledError):
         await run_bot(hub, api)
@@ -1520,3 +1532,58 @@ async def test_typed_text_cannot_fake_a_press(hub, chats):
     lines = hub.log_file(chats[0]).read_text().splitlines()
     assert lines[0].startswith("--- id=1 ")
     assert all(not l.startswith("--- press") for l in lines)
+
+
+async def test_outbox_send_with_buttons_is_what_makes_a_press_verified(hub, chats):
+    """End to end: the data is trusted because this hub put it under this message."""
+    client, _ = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    await process_outbox(hub, client)
+
+    await _run(hub, [[_press(msg_id=55)]])
+
+    assert "<button:clip:7:go:ab12cd34>" in hub.log_file(chats[0]).read_text()
+
+
+@pytest.mark.parametrize("press", [
+    _press(data="clip:999:go:ab12cd34"),          # well-formed, but no such button was sent
+    _press(msg_id=56),                             # a real button's data under another message
+    _press(chat_id=222),                           # ...or in another chat
+])
+async def test_bot_press_with_data_the_hub_never_sent_is_unverified(hub, chats, press):
+    """Telegram does not guarantee callback data matches a button on that message."""
+    _sent(hub, chats)
+    await _run(hub, [[press]])
+
+    logs = hub.log_file(chats[0]).read_text() + hub.log_file(chats[1]).read_text()
+    assert "<button:unverified>" in logs and "<button:clip" not in logs
+
+
+@pytest.mark.parametrize("bad", [
+    "bad", None, 5, [],
+    {"id": "1", "from": {"id": 7}, "message": [1], "data": "x"},
+    {"id": "1", "from": {"id": 7}, "message": {"message_id": 5, "chat": "bad"}, "data": "x"},
+    {"id": "1", "from": {"id": 7}, "message": {"message_id": 5, "chat": {"id": [111]}}, "data": "x"},
+    {"id": "1", "from": "eve", "message": {"message_id": 5, "chat": {"id": 111}}, "data": "x"},
+    {"id": "1", "from": {"id": 7, "first_name": 5}, "message": {"message_id": [5], "chat": {"id": 111}}, "data": ["x"]},
+    {"id": {"a": 1}, "from": {"id": "7"}, "message": {"message_id": 5, "chat": {"id": 111}, "message_thread_id": "3"}, "data": 9},
+])
+async def test_bot_malformed_press_never_stalls_the_offset(hub, chats, bad):
+    """A poison callback_query must not crash the loop before the offset advances."""
+    await _run(hub, [[{"update_id": 300, "callback_query": bad}, _update(update_id=301, msg_id=61)]])
+
+    assert "id=61" in hub.log_file(chats[0]).read_text()
+    assert (hub.state / "botapi.111111111.offset").read_text() == "301"
+
+
+async def test_bot_press_ids_stay_distinct_and_names_do_not_stand_for_identity(hub, chats):
+    _sent(hub, chats)
+    twin = {"id": 8, "first_name": "Bella", "last_name": "A"}
+    await _run(hub, [[_press(update_id=200, qid="abc"), _press(update_id=201, qid="def", user=twin),
+                      _press(update_id=202, qid="a b"), _press(update_id=203, qid="c d")]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    queries = [l.split("<query:")[1].rstrip(">") for l in lines]
+    assert queries[:2] == ["abc", "def"] and len(set(queries)) == 4
+    assert all(" " not in q for q in queries)
+    assert "<uid:7>" in lines[0] and "<uid:8>" in lines[1]

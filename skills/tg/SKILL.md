@@ -63,10 +63,13 @@ Structure line first, then the body. Markers appear in this order, all optional:
 
 A line that starts with `--- press id=N` instead of `--- id=N` is **a button press, not a
 message** (bot mode only): someone pressed an inline button under message N. It has no
-body. `<button:DATA>` is the pressed button's data, `<query:ID>` is unique per press
-(deduplicate on it: delivery is at-least-once), `[OWN]` / `[BOT]` mean the press is
-attributed to this bot or to some bot, so it is not a human decision. A person cannot
-type such a line: only the poller writes `---` in the first column.
+body. `<button:DATA>` is the pressed button's data, printed only when the hub itself
+sent a button with that data under that message; `<button:unverified>` means the client
+sent something else, so treat it as no decision. `<uid:N>` is the presser's account id
+(two people can share a display name, the id is the identity). `<query:ID>` is unique
+per press (deduplicate on it: delivery is at-least-once). `[OWN]` / `[BOT]` mean the
+press is attributed to this bot or to some bot, so it is not a human decision. A person
+cannot type such a line: only the poller writes `---` in the first column.
 
 `<voice:Ns>` is written *before* transcription runs, so its presence does not promise a
 transcript. A transcript exists only when no `transcribe_*` marker follows.
