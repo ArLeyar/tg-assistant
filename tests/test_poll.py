@@ -1703,3 +1703,36 @@ async def test_failed_send_with_buttons_releases_the_lock(hub, chats):
     await process_outbox(hub, client)
 
     assert (hub.outbox / "1.json").exists() and not hub.buttons_lock.locked()
+
+
+async def test_resent_job_leaves_both_messages_with_their_own_buttons_record(hub, chats, monkeypatch):
+    """The send succeeds, the job's rename fails, the retry sends a second message:
+    presses on the FIRST must stay verifiable after a restart too."""
+    import poller
+
+    client = poller.BotApi("t0ken")
+    ids = iter([55, 56])
+
+    async def fake_call(method, **params):
+        return {"message_id": next(ids)}
+
+    client.call = fake_call
+    job = hub.outbox / "1.json"
+    job.write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    real_rename = poller.Path.rename
+    fails = {"n": 1}
+
+    def flaky(self, target):
+        if self.name == "1.json" and fails["n"]:
+            fails["n"] -= 1
+            raise OSError("rename failed")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(poller.Path, "rename", flaky)
+    await process_outbox(hub, client)
+    await process_outbox(hub, client)
+
+    assert (hub.outbox / "1.json.sent_56").exists()
+    fresh = poller.Hub(hub.base, chats)
+    assert GO in await poller.sent_buttons(fresh, chats[0], 55)
+    assert GO in await poller.sent_buttons(fresh, chats[0], 56)

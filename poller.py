@@ -1323,9 +1323,24 @@ def stage_buttons(hub: Hub, job: str, buttons: list[list[dict]]) -> Path:
 
 
 def remember_buttons(hub: Hub, chat: Chat, message_id: int, buttons: list[list[dict]]) -> None:
-    """Register sent callback data in memory, so presses verify at once even while
-    the on-disk binding is still pending."""
-    hub.buttons_mem[(chat.id, message_id)] = {b["callback_data"] for row in buttons for b in row}
+    """Bind sent callback data to the message id Telegram returned.
+
+    Memory first, so presses verify at once. Then the binding is written under its
+    own message id right away, independently of the outbox job's rename: if that
+    rename fails the job is sent again as a second message, and the staged file will
+    follow the second one, so the first must already have its own record. Should
+    this write fail too, the staged file still covers the delivered job (flush_buttons).
+    """
+    data = {b["callback_data"] for row in buttons for b in row}
+    hub.buttons_mem[(chat.id, message_id)] = data
+    target = _buttons_file(hub, chat, message_id)
+    try:
+        tmp = target.with_suffix(".tmp")
+        _write_synced(tmp, json.dumps(sorted(data)))
+        os.replace(tmp, target)
+    except OSError:
+        hub.log_once(f"buttons-unsaved:{chat.id}.{message_id}",
+                     f"buttons of {chat.alias} id={message_id} not stored directly, the staged copy will follow")
 
 
 def flush_buttons(hub: Hub) -> None:
