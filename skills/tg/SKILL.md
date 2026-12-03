@@ -59,6 +59,17 @@ Structure line first, then the body. Markers appear in this order, all optional:
 | `<video:no_audio>` | the video had no sound track, nothing to transcribe. |
 | `<video:transcribe_timeout>` etc. | the video's extracted audio failed to transcribe (same reasons as voice). The body is not a transcript. |
 | `<render_failed: see errors.log>` | the message could not be parsed at all. Only its id is known. |
+| `<buttons:N>` | (bot mode, on an `[OWN]` echo) the send carried N inline buttons |
+
+A line that starts with `--- press id=N` instead of `--- id=N` is **a button press, not a
+message** (bot mode only): someone pressed an inline button under message N. It has no
+body. `<button:DATA>` is the pressed button's data, printed only when the hub itself
+sent a button with that data under that message; `<button:unverified>` means the client
+sent something else, so treat it as no decision. `<uid:N>` is the presser's account id
+(two people can share a display name, the id is the identity). `<query:ID>` is unique
+per press (deduplicate on it: delivery is at-least-once). `[OWN]` / `[BOT]` mean the
+press is attributed to this bot or to some bot, so it is not a human decision. A person
+cannot type such a line: only the poller writes `---` in the first column.
 
 `<voice:Ns>` is written *before* transcription runs, so its presence does not promise a
 transcript. A transcript exists only when no `transcribe_*` marker follows.
@@ -181,13 +192,14 @@ Format:
 | React | `{"chat": "<alias>", "react_id": <id>, "reaction": "👍"}` (`""` or omit `reaction` = clear) |
 | Forward here | `{"chat": "<dest>", "forward_id": <id>, "from": "<source alias>"}` (both must be configured chats) |
 | Post in a forum topic | add `"topic": <id>` to any send (id from a `<topic:N>` marker) |
+| Inline buttons (bot mode only) | add `"buttons": [[{"text": "OK", "data": "ok:1"}, ...], ...]` to a text send or a single-file send; `data` is `[A-Za-z0-9:_-]{1,64}`; presses come back as `--- press` log records |
 
 One action per job. `text`/`files` is a send; `edit_id` edits; the rest
 (`delete_id`, `pin_id`, `unpin_id`, `react_id`, `forward_id`) are pure actions that carry
 no text. Combining two actions, or putting text beside a pure action, fails the job.
 
 Only these keys exist: `chat`, `text`, `reply_to`, `edit_id`, `files`, `topic`,
-`delete_id`, `pin_id`, `unpin_id`, `react_id`, `reaction`, `forward_id`, `from`. **An unknown key
+`delete_id`, `pin_id`, `unpin_id`, `react_id`, `reaction`, `forward_id`, `from`, `buttons`. **An unknown key
 fails the job** — it does not "do the part I understood". A job with `file` (singular)
 once went out as text alone: the file vanished, the job was marked delivered, and the
 customer never got the document. Paths must be absolute and must exist; they are checked

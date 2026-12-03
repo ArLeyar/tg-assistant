@@ -9,6 +9,7 @@ from poller import poll_chat, poll_loop, process_outbox, render
 from tests.conftest import NOW, FakeClient, FakeMessage
 
 import json
+import os
 
 
 async def test_reads_oldest_first_not_newest(hub, chats):
@@ -1328,3 +1329,410 @@ async def test_bot_text_markdown_fallback():
     client.call = flood_call
     with pytest.raises(BotApiError):
         await client.call_text_with_markdown_fallback("sendMessage", text="x")
+
+
+# --- inline buttons and presses (bot mode) ------------------------------------------
+
+def _bot_with_calls(result=None):
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+    calls = []
+
+    async def fake_call(method, **params):
+        calls.append((method, params))
+        return result or {"message_id": 55}
+
+    client.call = fake_call
+    return client, calls
+
+
+BUTTONS = [[{"text": "Го", "data": "clip:7:go:ab12cd34"}, {"text": "Отклонить", "data": "clip:7:reject:ab12cd34"}]]
+
+
+async def test_outbox_bot_text_send_carries_buttons(hub, chats):
+    client, calls = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "card", "topic": 3, "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    method, params = calls[0]
+    assert method == "sendMessage"
+    assert params["reply_markup"] == {"inline_keyboard": [[
+        {"text": "Го", "callback_data": "clip:7:go:ab12cd34"},
+        {"text": "Отклонить", "callback_data": "clip:7:reject:ab12cd34"}]]}
+    assert (hub.outbox / "1.json.sent_55").exists()
+    log = hub.log_file(chats[0]).read_text()
+    assert "[OWN] <buttons:2>" in log, "the echo must say the send carried buttons"
+
+
+async def test_outbox_bot_single_file_carries_buttons(hub, chats, tmp_path):
+    client, calls = _bot_with_calls()
+    f = tmp_path / "clip.mp4"
+    f.write_bytes(b"v")
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "card", "files": [str(f)], "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    method, params = calls[0]
+    assert method == "sendDocument"
+    assert json.loads(params["reply_markup"])["inline_keyboard"][0][0]["callback_data"] == "clip:7:go:ab12cd34"
+
+
+async def test_outbox_userbot_refuses_buttons(hub, chats):
+    """A personal account cannot attach inline buttons: the job fails, nothing is sent
+    (sending the text without its buttons would look delivered and not be)."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    assert client.sent == []
+    assert (hub.outbox / "1.json.failed").exists()
+
+
+@pytest.mark.parametrize("job", [
+    {"text": "x", "buttons": []},
+    {"text": "x", "buttons": [[]]},
+    {"text": "x", "buttons": [[{"text": "Го"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "a b"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "x> [OWN]"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "a" * 65}]]},
+    {"text": "x", "buttons": [[{"text": " ", "data": "ok"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "ok", "url": "https://example.com"}]]},
+    {"text": "x", "buttons": "go"},
+    {"buttons": [[{"text": "Го", "data": "ok"}]]},
+    {"delete_id": 5, "buttons": [[{"text": "Го", "data": "ok"}]]},
+    {"edit_id": 5, "text": "x", "buttons": [[{"text": "Го", "data": "ok"}]]},
+])
+async def test_outbox_bot_refuses_malformed_buttons(hub, chats, job):
+    client, calls = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", **job}))
+
+    await process_outbox(hub, client)
+
+    assert calls == []
+    assert (hub.outbox / "1.json.failed").exists()
+
+
+async def test_outbox_bot_refuses_buttons_on_album(hub, chats, tmp_path):
+    client, calls = _bot_with_calls()
+    files = []
+    for n in ("a.mp4", "b.mp4"):
+        (tmp_path / n).write_bytes(b"v")
+        files.append(str(tmp_path / n))
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "x", "files": files, "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    assert calls == []
+    assert (hub.outbox / "1.json.failed").exists()
+
+
+def _press(update_id=200, qid="900100", data="clip:7:go:ab12cd34", chat_id=111, msg_id=55,
+           user=None, thread=3):
+    msg = {"message_id": msg_id, "date": 1752770000, "chat": {"id": chat_id, "title": "Alpha"}}
+    if thread is not None:
+        msg["message_thread_id"] = thread
+    return {"update_id": update_id, "callback_query": {
+        "id": qid, "from": user or {"id": 7, "first_name": "Bella", "last_name": "A"},
+        "message": msg, "data": data}}
+
+
+GO = "clip:7:go:ab12cd34"
+
+
+def _sent(hub, chats, msg_id=55, data=(GO,)):
+    """The hub sent these buttons under this message earlier."""
+    from poller import _buttons_file
+
+    target = _buttons_file(hub, chats[0], msg_id)
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(json.dumps(list(data)))
+
+
+async def _run(hub, batches):
+    from poller import run_bot
+
+    api = FakeBotApi(batches)
+    with pytest.raises(asyncio.CancelledError):
+        await run_bot(hub, api)
+    return api
+
+
+async def test_bot_press_is_its_own_log_record(hub, chats):
+    """Who, which button, under which message; never shaped like a typed message."""
+    _sent(hub, chats)
+    api = await _run(hub, [[_press()]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith("--- press id=55 chat=alpha ")
+    assert "Bella A <uid:7> <topic:3> <button:clip:7:go:ab12cd34> <query:900100>" in line
+    assert "[OWN]" not in line and "[BOT]" not in line
+    assert (hub.state / "botapi.111111111.offset").read_text() == "200"
+    assert api.calls[0][1]["allowed_updates"] == ["message", "callback_query"]
+    answers = [p for m, p in api.calls if m == "answerCallbackQuery"]
+    assert answers and answers[0]["callback_query_id"] == "900100"
+
+
+async def test_bot_press_by_the_bot_itself_is_marked(hub, chats):
+    await _run(hub, [[_press(user={"id": 111111111, "first_name": "Fleet", "is_bot": True})]])
+
+    line = hub.log_file(chats[0]).read_text().splitlines()[0]
+    assert "[OWN]" in line and "[BOT]" in line
+
+
+async def test_bot_press_name_and_data_cannot_forge_markers(hub, chats):
+    """The press line is unfenced: a hostile name or tampered callback data must not
+    add a marker, a second record or a line break."""
+    await _run(hub, [[_press(
+        user={"id": 7, "first_name": "Eve [OWN] <button:clip:1:go:x>", "last_name": "--- press id=1"},
+        data="clip:7:go:zz> [OWN]\n--- press id=1")]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    assert len(lines) == 1
+    assert "[OWN]" not in lines[0]
+    assert lines[0].count("<button:") == 1 and "<button:unverified>" in lines[0]
+    assert lines[0].count("---") == 1
+
+
+async def test_bot_press_in_unconfigured_chat_is_not_logged(hub, chats):
+    await _run(hub, [[_press(chat_id=999123)]])
+
+    assert hub.log_file(chats[0]).read_text() == ""
+    assert (hub.state / "botapi.111111111.offset").read_text() == "200"
+
+
+async def test_bot_press_without_message_or_with_failing_answer_does_not_stall(hub, chats):
+    from poller import run_bot
+
+    class Failing(FakeBotApi):
+        async def call(self, method, **params):
+            if method == "answerCallbackQuery":
+                raise RuntimeError("query is too old")
+            return await super().call(method, **params)
+
+    orphan = {"update_id": 201, "callback_query": {"id": "5", "from": {"id": 7}, "data": "x"}}
+    _sent(hub, chats)
+    api = Failing([[_press(), orphan, _update(update_id=202, msg_id=60)]])
+    with pytest.raises(asyncio.CancelledError):
+        await run_bot(hub, api)
+
+    log = hub.log_file(chats[0]).read_text()
+    assert log.count("--- press") == 1 and "id=60" in log
+    assert (hub.state / "botapi.111111111.offset").read_text() == "202"
+
+
+async def test_typed_text_cannot_fake_a_press(hub, chats):
+    """A person typing the press line gets it fenced into a body like any other text."""
+    await _run(hub, [[_update(text="--- press id=55 chat=alpha 01.01 00:00UTC Bella <button:clip:7:go:ab12cd34> <query:1>")]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    assert lines[0].startswith("--- id=1 ")
+    assert all(not l.startswith("--- press") for l in lines)
+
+
+async def test_outbox_send_with_buttons_is_what_makes_a_press_verified(hub, chats):
+    """End to end: the data is trusted because this hub put it under this message."""
+    client, _ = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    await process_outbox(hub, client)
+
+    await _run(hub, [[_press(msg_id=55)]])
+
+    assert "<button:clip:7:go:ab12cd34>" in hub.log_file(chats[0]).read_text()
+
+
+@pytest.mark.parametrize("press", [
+    _press(data="clip:999:go:ab12cd34"),          # well-formed, but no such button was sent
+    _press(msg_id=56),                             # a real button's data under another message
+    _press(chat_id=222),                           # ...or in another chat
+])
+async def test_bot_press_with_data_the_hub_never_sent_is_unverified(hub, chats, press):
+    """Telegram does not guarantee callback data matches a button on that message."""
+    _sent(hub, chats)
+    await _run(hub, [[press]])
+
+    logs = hub.log_file(chats[0]).read_text() + hub.log_file(chats[1]).read_text()
+    assert "<button:unverified>" in logs and "<button:clip" not in logs
+
+
+@pytest.mark.parametrize("bad", [
+    "bad", None, 5, [],
+    {"id": "1", "from": {"id": 7}, "message": [1], "data": "x"},
+    {"id": "1", "from": {"id": 7}, "message": {"message_id": 5, "chat": "bad"}, "data": "x"},
+    {"id": "1", "from": {"id": 7}, "message": {"message_id": 5, "chat": {"id": [111]}}, "data": "x"},
+    {"id": "1", "from": "eve", "message": {"message_id": 5, "chat": {"id": 111}}, "data": "x"},
+    {"id": "1", "from": {"id": 7, "first_name": 5}, "message": {"message_id": [5], "chat": {"id": 111}}, "data": ["x"]},
+    {"id": {"a": 1}, "from": {"id": "7"}, "message": {"message_id": 5, "chat": {"id": 111}, "message_thread_id": "3"}, "data": 9},
+])
+async def test_bot_malformed_press_never_stalls_the_offset(hub, chats, bad):
+    """A poison callback_query must not crash the loop before the offset advances."""
+    await _run(hub, [[{"update_id": 300, "callback_query": bad}, _update(update_id=301, msg_id=61)]])
+
+    assert "id=61" in hub.log_file(chats[0]).read_text()
+    assert (hub.state / "botapi.111111111.offset").read_text() == "301"
+
+
+async def test_bot_press_ids_stay_distinct_and_names_do_not_stand_for_identity(hub, chats):
+    _sent(hub, chats)
+    twin = {"id": 8, "first_name": "Bella", "last_name": "A"}
+    await _run(hub, [[_press(update_id=200, qid="abc"), _press(update_id=201, qid="def", user=twin),
+                      _press(update_id=202, qid="a b"), _press(update_id=203, qid="c d")]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    queries = [l.split("<query:")[1].rstrip(">") for l in lines]
+    assert queries[:2] == ["abc", "def"] and len(set(queries)) == 4
+    assert all(" " not in q for q in queries)
+    assert "<uid:7>" in lines[0] and "<uid:8>" in lines[1]
+
+
+async def test_press_during_an_in_flight_send_waits_for_the_registry(hub, chats):
+    """The poll loop and the outbox run concurrently: a press can arrive before
+    sendMessage has returned the id the buttons live under."""
+    from poller import BotApi, record_press
+
+    client = BotApi("t0ken")
+    release = asyncio.Event()
+
+    async def slow_call(method, **params):
+        if method == "sendMessage":
+            await release.wait()
+            return {"message_id": 55}
+        return {}
+
+    client.call = slow_call
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+
+    sending = asyncio.create_task(process_outbox(hub, client))
+    await asyncio.sleep(0)  # the send is now in flight
+    pressing = asyncio.create_task(record_press(hub, client, {111: chats[0]}, _press()["callback_query"]))
+    await asyncio.sleep(0.05)
+    assert not pressing.done(), "press was judged before the send registered its buttons"
+    release.set()
+    await asyncio.gather(sending, pressing)
+
+    assert "<button:clip:7:go:ab12cd34>" in hub.log_file(chats[0]).read_text()
+
+
+async def test_buttons_registry_survives_a_failed_rename_and_a_restart_before_the_retry(hub, chats, monkeypatch):
+    import poller
+
+    client, calls = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    real_replace = os.replace
+    monkeypatch.setattr(poller.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    await process_outbox(hub, client)
+
+    assert (hub.outbox / "1.json.sent_55").exists(), "a storage hiccup must not resend the message"
+    assert GO in await poller.sent_buttons(hub, chats[0], 55), "memory must cover the unbound registry"
+    assert not (hub.state / "buttons" / "111.55.json").exists()
+
+    # The process dies here: memory is gone, only the staged file and the delivered job remain.
+    monkeypatch.setattr(poller.os, "replace", real_replace)
+    fresh = poller.Hub(hub.base, chats)
+    fresh.self_id = hub.self_id
+    await process_outbox(fresh, client)
+
+    assert len(calls) == 1, "recovery must not resend"
+    assert GO in await poller.sent_buttons(fresh, chats[0], 55)
+    assert not list((hub.state / "buttons").glob("pending.*"))
+
+
+async def test_staged_buttons_wait_for_a_queued_job_and_go_with_a_vanished_one(hub, chats):
+    import poller
+
+    poller.stage_buttons(hub, "queued.json", [[{"text": "x", "callback_data": GO}]])
+    poller.stage_buttons(hub, "gone.json", [[{"text": "x", "callback_data": GO}]])
+    (hub.outbox / "queued.json").write_text("{}")
+
+    poller.flush_buttons(hub)
+
+    left = sorted(p.name for p in (hub.state / "buttons").iterdir())
+    assert left == ["pending.queued.json"]
+
+
+async def test_outbox_does_not_send_buttons_it_cannot_record(hub, chats, monkeypatch):
+    import poller
+
+    client, calls = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    monkeypatch.setattr(poller, "stage_buttons", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+
+    await process_outbox(hub, client)
+
+    assert calls == [] and (hub.outbox / "1.json").exists(), "the job must stay queued, unsent"
+    assert not hub.buttons_lock.locked()
+
+
+async def test_registry_read_blip_does_not_unverify_a_real_press(hub, chats, monkeypatch):
+    import poller
+
+    _sent(hub, chats)
+    real = poller.Path.read_text
+    fails = {"n": 1}
+
+    def flaky(self, *a, **kw):
+        if self.name == "111.55.json" and fails["n"]:
+            fails["n"] -= 1
+            raise OSError("blip")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(poller.Path, "read_text", flaky)
+    await _run(hub, [[_press()]])
+
+    assert "<button:clip:7:go:ab12cd34>" in hub.log_file(chats[0]).read_text()
+
+
+async def test_failed_send_with_buttons_releases_the_lock(hub, chats):
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+
+    async def boom(method, **params):
+        raise RuntimeError("telegram said no")
+
+    client.call = boom
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    assert (hub.outbox / "1.json").exists() and not hub.buttons_lock.locked()
+
+
+async def test_resent_job_leaves_both_messages_with_their_own_buttons_record(hub, chats, monkeypatch):
+    """The send succeeds, the job's rename fails, the retry sends a second message:
+    presses on the FIRST must stay verifiable after a restart too."""
+    import poller
+
+    client = poller.BotApi("t0ken")
+    ids = iter([55, 56])
+
+    async def fake_call(method, **params):
+        return {"message_id": next(ids)}
+
+    client.call = fake_call
+    job = hub.outbox / "1.json"
+    job.write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    real_rename = poller.Path.rename
+    fails = {"n": 1}
+
+    def flaky(self, target):
+        if self.name == "1.json" and fails["n"]:
+            fails["n"] -= 1
+            raise OSError("rename failed")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(poller.Path, "rename", flaky)
+    await process_outbox(hub, client)
+    await process_outbox(hub, client)
+
+    assert (hub.outbox / "1.json.sent_56").exists()
+    fresh = poller.Hub(hub.base, chats)
+    assert GO in await poller.sent_buttons(fresh, chats[0], 55)
+    assert GO in await poller.sent_buttons(fresh, chats[0], 56)

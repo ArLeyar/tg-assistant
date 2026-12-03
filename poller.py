@@ -29,6 +29,7 @@ Outbox protocol (for whoever drops jobs in):
     {"chat": "<alias>", "unpin_id": <id>}                              unpin a message
     {"chat": "<alias>", "react_id": <id>, "reaction": "👍"}            react ("" or omit = clear)
     {"chat": "<alias>", "forward_id": <id>, "from": "<alias>"}         forward here from another chat
+    {"chat": "<alias>", "text": "...", "buttons": [[{"text": "OK", "data": "ok:1"}]]}   bot mode: inline buttons
 
 `topic` is a forum topic id (learned from a <topic:ID> marker in the log); it threads
 the send into that topic and combines with reply_to and files.
@@ -37,6 +38,19 @@ Exactly one action per job: text/files (a send), or one of edit_id/delete_id/pin
 unpin_id/react_id/forward_id. A pure action (everything but edit_id) carries no text.
 `forward_id` needs `from` (a configured source alias): both ends must be in chats.yaml,
 same as any send, so an agent can't be talked into forwarding to a stranger.
+
+`buttons` (MODE=bot only) attaches inline buttons to a text send or to a single file:
+rows of {"text", "data"}, data limited to [A-Za-z0-9:_-]{1,64}. A press never arrives as
+a message; it is written to the chat log as its own record:
+
+    --- press id=<message with the buttons> chat=<alias> <date>UTC <who> <uid:N> <topic:N> <button:DATA> <query:ID>
+
+The header starts with `--- press`, never `--- id=`, so a press cannot be confused with
+something a person wrote, and a person cannot type one (bodies are fenced with `| `).
+DATA is printed only when this hub sent a button with that data under that message;
+anything else (a modified client can send any string) reads <button:unverified>.
+<uid:N> is the presser's account id: a display name is not an identity.
+[OWN] marks a press attributed to this bot, [BOT] one from any bot: neither is a human.
 
 Keys only from OUTBOX_KEYS. An unfamiliar key goes to .failed, not "I'll do what I
 think it means": a job with `file` instead of `files` once went out as text only, the
@@ -56,6 +70,7 @@ goes out once the connection is back.
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -136,7 +151,35 @@ TRANSIENT = (FloodError, ConnectionError, OSError, asyncio.TimeoutError)
 # delivered, leaving the customer without their document. Silent degradation is worse
 # than crashing: a crash gets fixed, half-finished work ships to a person.
 OUTBOX_KEYS = {"chat", "text", "reply_to", "edit_id", "files", "topic", "delete_id",
-               "pin_id", "unpin_id", "react_id", "reaction", "forward_id", "from"}
+               "pin_id", "unpin_id", "react_id", "reaction", "forward_id", "from", "buttons"}
+
+# Callback data comes back from the presser's client, so it is as untrusted as a
+# message body, and it lands in the UNFENCED service line: restrict it to a grammar
+# that cannot carry a marker or a line break.
+BUTTON_DATA = re.compile(r"[A-Za-z0-9:_-]{1,64}")
+BUTTON_ROWS, BUTTON_ROW_LEN, BUTTON_TEXT_MAX = 8, 8, 64
+
+
+def parse_buttons(raw) -> list[list[dict]]:
+    """Validate an outbox `buttons` value and return Telegram's inline_keyboard shape."""
+    if not isinstance(raw, list) or not raw or len(raw) > BUTTON_ROWS:
+        raise ValueError(f"buttons must be 1..{BUTTON_ROWS} rows")
+    rows = []
+    for row in raw:
+        if not isinstance(row, list) or not row or len(row) > BUTTON_ROW_LEN:
+            raise ValueError(f"each buttons row must hold 1..{BUTTON_ROW_LEN} buttons")
+        out = []
+        for b in row:
+            if not isinstance(b, dict) or set(b) != {"text", "data"}:
+                raise ValueError('a button is exactly {"text": ..., "data": ...}')
+            text, data = b["text"], b["data"]
+            if not isinstance(text, str) or not text.strip() or len(text) > BUTTON_TEXT_MAX:
+                raise ValueError(f"button text must be 1..{BUTTON_TEXT_MAX} characters")
+            if not isinstance(data, str) or not BUTTON_DATA.fullmatch(data):
+                raise ValueError(f"button data must match {BUTTON_DATA.pattern}")
+            out.append({"text": text, "callback_data": data})
+        rows.append(out)
+    return rows
 
 # Verbs that act on an EXISTING message and carry no body of their own (unlike edit_id,
 # which carries the new text). At most one may appear, and never beside text/files/edit:
@@ -263,6 +306,9 @@ class Hub:
         self.retry_after: dict[str, float] = {}  # outbox file -> monotonic time to leave it alone until
         self.logged: set[str] = set()  # already complained about, don't repeat every 5s
         self.last_ok: float = 0.0  # monotonic time of the last successful Telegram response
+        # Inline buttons this process sent: (chat id, message id) -> callback data.
+        self.buttons_mem: dict[tuple[int, int], set[str]] = {}
+        self.buttons_lock = asyncio.Lock()  # a send with buttons vs. verifying a press
 
     def log_once(self, key: str, context: str) -> None:
         """One record per problem, not per tick.
@@ -697,6 +743,7 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
     "Cannot send requests while disconnected". Marking that .failed would silently
     lose a legitimate reply to a customer.
     """
+    flush_buttons(hub)
     for path in sorted(hub.outbox.glob("*.json")):
         try:
             spec = json.loads(path.read_text())
@@ -748,6 +795,17 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                     raise ValueError(f"refused to send {f}: {why}")
             if files and spec.get("edit_id"):
                 raise ValueError("edit_id and files are incompatible: an attachment cannot be added to an already-sent message")
+            buttons = None
+            if "buttons" in spec:
+                if not isinstance(client, BotApi):
+                    raise ValueError("buttons need MODE=bot: a personal account cannot attach inline buttons")
+                if pure or "edit_id" in spec:
+                    raise ValueError("buttons ride on a send (text or one file), not on an action")
+                if len(files) > 1:
+                    raise ValueError("buttons with several files: an album has no keyboard, send one file")
+                if not files and not text.strip():
+                    raise ValueError("buttons need a text or a file to hang on")
+                buttons = parse_buttons(spec["buttons"])
         except Exception:
             hub.log_error(f"outbox unparseable {path.name}")
             path.rename(path.with_suffix(".json.failed"))
@@ -770,6 +828,17 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                 return {"reply_to": reply_to if first else None, "topic": topic}
             return {"reply_to": (reply_to if first else None) or topic}
 
+        # Passed only when present: the telethon client has no such parameter, and
+        # validation above already refused buttons outside bot mode.
+        keyboard = {"buttons": buttons} if buttons else {}
+        if buttons:
+            try:
+                stage_buttons(hub, path.name, buttons)
+            except OSError:
+                # Nothing was sent: the job stays queued and is retried like a send failure.
+                hub.log_once(f"outbox-stuck:{path.name}", f"outbox {path.name}: cannot record its buttons")
+                continue
+            await hub.buttons_lock.acquire()
         try:
             if spec.get("delete_id"):
                 await client.delete_messages(chat.id, [spec["delete_id"]])
@@ -817,14 +886,18 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                     sent = await client.send_file(
                         chat.id, group,
                         caption=(text or None) if i == 0 else None,
-                        **reply_and_topic(i == 0),
+                        **reply_and_topic(i == 0), **keyboard,
                     )
                     first = sent[0] if isinstance(sent, list) else sent
                     if sent_id is None:
                         sent_id = first.id
+                if buttons:
+                    remember_buttons(hub, chat, sent_id, buttons)
                 path.rename(path.with_suffix(f".json.sent_{sent_id}"))
             else:
-                sent = await client.send_message(chat.id, text, **reply_and_topic(True))
+                sent = await client.send_message(chat.id, text, **reply_and_topic(True), **keyboard)
+                if buttons:
+                    remember_buttons(hub, chat, sent.id, buttons)
                 path.rename(path.with_suffix(f".json.sent_{sent.id}"))
                 sent_id = sent.id
             # Bot API never echoes the bot's own sends back through getUpdates, so
@@ -832,7 +905,10 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             # the skill's duplicate-reply check is blind. Userbot mode skips this:
             # its own echo arrives through polling and would double-log.
             if sent_id is not None and isinstance(client, BotApi):
-                hub.append_log(chat, f"--- id={sent_id} chat={chat.alias} {_now()}UTC bot [OWN]\n"
+                marks = f" <buttons:{sum(len(r) for r in buttons)}>" if buttons else ""
+                if buttons:
+                    flush_buttons(hub)
+                hub.append_log(chat, f"--- id={sent_id} chat={chat.alias} {_now()}UTC bot [OWN]{marks}\n"
                                      + quote_body(text))
             hub.retry_after.pop(path.name, None)
             hub.logged.discard(f"outbox-stuck:{path.name}")
@@ -854,6 +930,9 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             # a customer. A hopeless job just sits in the outbox, complains once,
             # and waits to be noticed. That's cheap. A lost message is not.
             hub.log_once(f"outbox-stuck:{path.name}", f"outbox {path.name}: not going out")
+        finally:
+            if buttons and hub.buttons_lock.locked():
+                hub.buttons_lock.release()
 
 
 async def outbox_loop(hub: Hub, client: TelegramClient) -> None:
@@ -1028,8 +1107,10 @@ class BotApi:
 
     # --- the telethon-shaped surface used by process_outbox -------------------------
 
-    async def send_message(self, chat_id: int, text: str, reply_to=None, topic=None):
+    async def send_message(self, chat_id: int, text: str, reply_to=None, topic=None, buttons=None):
         params = {"chat_id": chat_id, "text": text}
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": buttons}
         if topic:
             params["message_thread_id"] = topic
         if reply_to:
@@ -1037,7 +1118,8 @@ class BotApi:
         r = await self.call_text_with_markdown_fallback("sendMessage", **params)
         return SimpleNamespace(id=r["message_id"])
 
-    async def send_file(self, chat_id: int, files: list, caption=None, reply_to=None, topic=None):
+    async def send_file(self, chat_id: int, files: list, caption=None, reply_to=None, topic=None,
+                        buttons=None):
         """One HTTP call whatever the file count. A per-file loop would resend the
         already-delivered head of the list when a retry follows a mid-batch failure:
         outbound duplicates in a real chat. sendMediaGroup is atomic like telethon's
@@ -1051,6 +1133,9 @@ class BotApi:
         if len(paths) == 1:
             if caption:
                 params["caption"] = caption
+            if buttons:
+                # multipart: nested values travel as JSON strings, like reply_parameters.
+                params["reply_markup"] = json.dumps({"inline_keyboard": buttons})
             r = await self.call("sendDocument", files={"document": paths[0]}, **params)
             return SimpleNamespace(id=r["message_id"])
         media = [{"type": "document", "media": f"attach://f{i}"} for i in range(len(paths))]
@@ -1208,6 +1293,187 @@ def _write_offset(hub: Hub, value: int) -> None:
         os.close(fd)
 
 
+def _buttons_file(hub: Hub, chat: Chat, message_id: int) -> Path:
+    return hub.state / "buttons" / f"{chat.id}.{message_id}.json"
+
+
+def _write_synced(path: Path, text: str) -> None:
+    with path.open("w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def stage_buttons(hub: Hub, job: str, buttons: list[list[dict]]) -> Path:
+    """Write the callback data of a job to disk BEFORE the send.
+
+    Telegram does not promise that the data in a callback_query matches a button on
+    the message it names: a modified client can send any string. The press record
+    carries the data only when this hub sent exactly that data under exactly that
+    message, so the record of what was sent must not be losable. Written first, a
+    full disk fails the job before anything reaches the chat. After the send the
+    file only has to be renamed to its message id, and everything that rename needs
+    is on disk: this file and the delivered job `<job>.sent_<id>` (flush_buttons).
+    """
+    folder = hub.state / "buttons"
+    folder.mkdir(exist_ok=True)
+    staged = folder / f"pending.{job}"
+    _write_synced(staged, json.dumps(sorted({b["callback_data"] for row in buttons for b in row})))
+    return staged
+
+
+def remember_buttons(hub: Hub, chat: Chat, message_id: int, buttons: list[list[dict]]) -> None:
+    """Bind sent callback data to the message id Telegram returned.
+
+    Memory first, so presses verify at once. Then the binding is written under its
+    own message id right away, independently of the outbox job's rename: if that
+    rename fails the job is sent again as a second message, and the staged file will
+    follow the second one, so the first must already have its own record. Should
+    this write fail too, the staged file still covers the delivered job (flush_buttons).
+    """
+    data = {b["callback_data"] for row in buttons for b in row}
+    hub.buttons_mem[(chat.id, message_id)] = data
+    target = _buttons_file(hub, chat, message_id)
+    try:
+        tmp = target.with_suffix(".tmp")
+        _write_synced(tmp, json.dumps(sorted(data)))
+        os.replace(tmp, target)
+    except OSError:
+        hub.log_once(f"buttons-unsaved:{chat.id}.{message_id}",
+                     f"buttons of {chat.alias} id={message_id} not stored directly, the staged copy will follow")
+
+
+def flush_buttons(hub: Hub) -> None:
+    """Bind every staged file whose job has been delivered to that job's message id.
+
+    Works from disk alone, so it also finishes what a previous process left behind
+    (rename failed, or the process died between the send and the rename). A staged
+    file whose job is still queued waits; one whose job is gone is dropped.
+    """
+    folder = hub.state / "buttons"
+    for staged in sorted(folder.glob("pending.*")) if folder.is_dir() else []:
+        job = staged.name[len("pending."):]
+        try:
+            if (hub.outbox / job).exists():
+                continue  # not sent yet
+            ids = []
+            for done in hub.outbox.iterdir():
+                head, sep, tail = done.name.rpartition(".sent_")
+                if sep and head == job and tail.isdigit():
+                    ids.append((int(tail), done))
+            if not ids:
+                staged.unlink()
+                continue
+            # Outbox names are unique per job; should one ever repeat, the newest
+            # message (ids only grow within a chat) is the one this file belongs to.
+            message_id, done = max(ids)
+            chat = hub.by_alias.get(json.loads(done.read_text()).get("chat"))
+            if chat is None:
+                staged.unlink()
+                continue
+            os.replace(staged, _buttons_file(hub, chat, message_id))
+            hub.logged.discard(f"buttons-unsaved:{job}")
+        except (OSError, ValueError, AttributeError):
+            hub.log_once(f"buttons-unsaved:{job}", f"buttons of outbox job {job} not bound to their message yet, retrying")
+
+
+async def sent_buttons(hub: Hub, chat: Chat, message_id: int) -> set[str]:
+    """Callback data this hub sent under that message; empty when it sent none.
+
+    A missing file is an answer (no buttons were sent there). Any other read error is
+    retried briefly: one blip must not turn a legitimate decision into `unverified`.
+    A file that stays unreadable is logged and treated as no buttons, because holding
+    the update offset on it would stop monitoring for every chat.
+    """
+    known = hub.buttons_mem.get((chat.id, message_id))
+    if known is not None:
+        return known
+    for attempt in range(3):
+        try:
+            return set(json.loads(_buttons_file(hub, chat, message_id).read_text()))
+        except FileNotFoundError:
+            return set()
+        except (OSError, ValueError, TypeError):
+            if attempt == 2:
+                hub.log_error(f"buttons of {chat.alias} id={message_id} unreadable: press recorded as unverified")
+            else:
+                await asyncio.sleep(0.2)
+    return set()
+
+
+QUERY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+async def press_line(hub: Hub, chat: Chat, q: dict) -> str | None:
+    """Service line for one button press, or None when the update names no message.
+
+    Everything here is external data on an UNFENCED line: the name goes through the
+    same SERVICE_CHARS strip as a message author, ids through int(), and the data is
+    printed only when this hub itself sent a button with exactly that data under
+    exactly that message. Anything else is still recorded (the fact of the press
+    matters) as `<button:unverified>`. A display name is not an identity: two accounts
+    may share one, so the numeric sender id rides along as <uid:N>.
+    """
+    msg = q.get("message") or {}
+    card = msg.get("message_id")
+    if isinstance(card, bool) or not isinstance(card, int):
+        return None  # inline-mode press or a message too old for Telegram to attach
+    who = q.get("from") or {}
+    uid = who.get("id")
+    if isinstance(uid, bool) or not isinstance(uid, int):
+        uid = 0
+    name = " ".join(str(p) for p in (who.get("first_name"), who.get("last_name")) if p)
+    name = SERVICE_CHARS.sub("", " ".join(name.split()))[:64] or str(uid or "?")
+    marks = [f"<uid:{uid}>"]
+    topic = msg.get("message_thread_id")
+    if isinstance(topic, int) and not isinstance(topic, bool):
+        title = hub.topics.get(topic)
+        marks.append(f"<topic:{topic}{(' ' + title) if title else ''}>")
+    if uid == hub.self_id:
+        marks.append("[OWN]")
+    if who.get("is_bot"):
+        marks.append("[BOT]")
+    data = q.get("data")
+    ok = (isinstance(data, str) and BUTTON_DATA.fullmatch(data)
+          and data in await sent_buttons(hub, chat, card))
+    marks.append(f"<button:{data if ok else 'unverified'}>")
+    # The id is an opaque string by Telegram's contract. Keep it when it is already
+    # line-safe; otherwise a digest, so two different ids never collapse into one.
+    qid = str(q.get("id") or "")
+    if not QUERY_ID.fullmatch(qid):
+        qid = "h" + hashlib.sha256(qid.encode()).hexdigest()[:32]
+    marks.append(f"<query:{qid}>")
+    return f"--- press id={card} chat={chat.alias} {_now()}UTC {name} " + " ".join(marks)
+
+
+async def record_press(hub: Hub, api: BotApi, by_id: dict, q) -> None:
+    """Write a press into the chat log, then tell Telegram it was received.
+
+    Reading the update sits inside the guard: a shape this code chokes on must not
+    escape before the offset advances, or the same poison update would be replayed
+    forever and monitoring would die for every chat. The log write sits outside it:
+    a failed write stays retryable through redelivery. The answer only stops the
+    spinner on the presser's button, so its failure is ignored (a query older than a
+    few minutes cannot be answered at all).
+    """
+    chat = line = qid = None
+    # A send with buttons holds this lock from before the request until what it sent is
+    # registered. Without it a press that arrives while sendMessage is still in flight
+    # would be judged against a registry that does not have its message yet.
+    async with hub.buttons_lock:
+        try:
+            qid = q.get("id")
+            chat = by_id.get(q["message"]["chat"]["id"])
+            line = await press_line(hub, chat, q) if chat else None
+        except Exception:
+            hub.log_error("press: unreadable callback_query")
+    if line:
+        hub.append_log(chat, line)
+    with suppress(Exception):
+        await api.call("answerCallbackQuery", callback_query_id=qid,
+                       **({"text": "✓"} if line else {}))
+
+
 async def run_bot(hub: Hub, api: BotApi) -> None:
     """MODE=bot main loop: getUpdates long polling.
 
@@ -1227,7 +1493,7 @@ async def run_bot(hub: Hub, api: BotApi) -> None:
     while True:
         try:
             updates = await api.call("getUpdates", http_timeout=60, offset=offset + 1,
-                                     timeout=50, allowed_updates=["message"])
+                                     timeout=50, allowed_updates=["message", "callback_query"])
             hub.last_ok = loop.time()
             hub.logged.discard("botapi-poll")
             hub.logged.discard("botapi-transient")
@@ -1280,6 +1546,9 @@ async def run_bot(hub: Hub, api: BotApi) -> None:
                             hub.log_error(f"render {chat.alias} id={mid}")
                             line = f"--- id={mid} chat={chat.alias} <render_failed: see errors.log>"
                         hub.append_log(chat, line)
+                press = u.get("callback_query")
+                if press:
+                    await record_press(hub, api, by_id, press)
                 # Log first, then confirm the offset: a crash in between replays one
                 # update instead of losing it. Same trade as the userbot cursor.
                 offset = u["update_id"]
