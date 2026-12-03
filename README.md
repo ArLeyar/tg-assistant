@@ -41,6 +41,9 @@ Telegram  ──►  poller (one process, owns the connection)
 - **Replying**: write `{"chat": "<alias>", "text": "...", "reply_to": <id>}` into
   `var/outbox/`. The poller sends it (as the bot in bot mode, as you in userbot mode)
   and marks the file delivered.
+- **Buttons (bot mode)**: a send may carry inline buttons (`"buttons": [[{"text": ..., "data": ...}]]`).
+  A press is written to the chat log as its own `--- press id=<message>` record with who
+  pressed and which button, so an agent can act on a tap the same way it acts on a reply.
 - **Manual vs automatic**: replies are drafted by the agent and, by default, require your
   approval before sending (the send step is simply not on the agent's allowlist). Add it
   to automate.

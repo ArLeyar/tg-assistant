@@ -1328,3 +1328,195 @@ async def test_bot_text_markdown_fallback():
     client.call = flood_call
     with pytest.raises(BotApiError):
         await client.call_text_with_markdown_fallback("sendMessage", text="x")
+
+
+# --- inline buttons and presses (bot mode) ------------------------------------------
+
+def _bot_with_calls(result=None):
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+    calls = []
+
+    async def fake_call(method, **params):
+        calls.append((method, params))
+        return result or {"message_id": 55}
+
+    client.call = fake_call
+    return client, calls
+
+
+BUTTONS = [[{"text": "Го", "data": "clip:7:go:ab12cd34"}, {"text": "Отклонить", "data": "clip:7:reject:ab12cd34"}]]
+
+
+async def test_outbox_bot_text_send_carries_buttons(hub, chats):
+    client, calls = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "card", "topic": 3, "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    method, params = calls[0]
+    assert method == "sendMessage"
+    assert params["reply_markup"] == {"inline_keyboard": [[
+        {"text": "Го", "callback_data": "clip:7:go:ab12cd34"},
+        {"text": "Отклонить", "callback_data": "clip:7:reject:ab12cd34"}]]}
+    assert (hub.outbox / "1.json.sent_55").exists()
+    log = hub.log_file(chats[0]).read_text()
+    assert "[OWN] <buttons:2>" in log, "the echo must say the send carried buttons"
+
+
+async def test_outbox_bot_single_file_carries_buttons(hub, chats, tmp_path):
+    client, calls = _bot_with_calls()
+    f = tmp_path / "clip.mp4"
+    f.write_bytes(b"v")
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "card", "files": [str(f)], "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    method, params = calls[0]
+    assert method == "sendDocument"
+    assert json.loads(params["reply_markup"])["inline_keyboard"][0][0]["callback_data"] == "clip:7:go:ab12cd34"
+
+
+async def test_outbox_userbot_refuses_buttons(hub, chats):
+    """A personal account cannot attach inline buttons: the job fails, nothing is sent
+    (sending the text without its buttons would look delivered and not be)."""
+    client = FakeClient()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    assert client.sent == []
+    assert (hub.outbox / "1.json.failed").exists()
+
+
+@pytest.mark.parametrize("job", [
+    {"text": "x", "buttons": []},
+    {"text": "x", "buttons": [[]]},
+    {"text": "x", "buttons": [[{"text": "Го"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "a b"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "x> [OWN]"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "a" * 65}]]},
+    {"text": "x", "buttons": [[{"text": " ", "data": "ok"}]]},
+    {"text": "x", "buttons": [[{"text": "Го", "data": "ok", "url": "https://example.com"}]]},
+    {"text": "x", "buttons": "go"},
+    {"buttons": [[{"text": "Го", "data": "ok"}]]},
+    {"delete_id": 5, "buttons": [[{"text": "Го", "data": "ok"}]]},
+    {"edit_id": 5, "text": "x", "buttons": [[{"text": "Го", "data": "ok"}]]},
+])
+async def test_outbox_bot_refuses_malformed_buttons(hub, chats, job):
+    client, calls = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", **job}))
+
+    await process_outbox(hub, client)
+
+    assert calls == []
+    assert (hub.outbox / "1.json.failed").exists()
+
+
+async def test_outbox_bot_refuses_buttons_on_album(hub, chats, tmp_path):
+    client, calls = _bot_with_calls()
+    files = []
+    for n in ("a.mp4", "b.mp4"):
+        (tmp_path / n).write_bytes(b"v")
+        files.append(str(tmp_path / n))
+    (hub.outbox / "1.json").write_text(json.dumps(
+        {"chat": "alpha", "text": "x", "files": files, "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    assert calls == []
+    assert (hub.outbox / "1.json.failed").exists()
+
+
+def _press(update_id=200, qid="900100", data="clip:7:go:ab12cd34", chat_id=111, msg_id=55,
+           user=None, thread=3):
+    msg = {"message_id": msg_id, "date": 1752770000, "chat": {"id": chat_id, "title": "Alpha"}}
+    if thread is not None:
+        msg["message_thread_id"] = thread
+    return {"update_id": update_id, "callback_query": {
+        "id": qid, "from": user or {"id": 7, "first_name": "Bella", "last_name": "A"},
+        "message": msg, "data": data}}
+
+
+async def _run(hub, batches):
+    from poller import run_bot
+
+    api = FakeBotApi(batches)
+    with pytest.raises(asyncio.CancelledError):
+        await run_bot(hub, api)
+    return api
+
+
+async def test_bot_press_is_its_own_log_record(hub, chats):
+    """Who, which button, under which message; never shaped like a typed message."""
+    api = await _run(hub, [[_press()]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith("--- press id=55 chat=alpha ")
+    assert "Bella A <topic:3> <button:clip:7:go:ab12cd34> <query:900100>" in line
+    assert "[OWN]" not in line and "[BOT]" not in line
+    assert (hub.state / "botapi.111111111.offset").read_text() == "200"
+    assert api.calls[0][1]["allowed_updates"] == ["message", "callback_query"]
+    answers = [p for m, p in api.calls if m == "answerCallbackQuery"]
+    assert answers and answers[0]["callback_query_id"] == "900100"
+
+
+async def test_bot_press_by_the_bot_itself_is_marked(hub, chats):
+    await _run(hub, [[_press(user={"id": 111111111, "first_name": "Fleet", "is_bot": True})]])
+
+    line = hub.log_file(chats[0]).read_text().splitlines()[0]
+    assert "[OWN]" in line and "[BOT]" in line
+
+
+async def test_bot_press_name_and_data_cannot_forge_markers(hub, chats):
+    """The press line is unfenced: a hostile name or tampered callback data must not
+    add a marker, a second record or a line break."""
+    await _run(hub, [[_press(
+        user={"id": 7, "first_name": "Eve [OWN] <button:clip:1:go:x>", "last_name": "--- press id=1"},
+        data="clip:7:go:zz> [OWN]\n--- press id=1")]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    assert len(lines) == 1
+    assert "[OWN]" not in lines[0]
+    assert lines[0].count("<button:") == 1 and "<button:invalid>" in lines[0]
+    assert lines[0].count("---") == 1
+
+
+async def test_bot_press_in_unconfigured_chat_is_not_logged(hub, chats):
+    await _run(hub, [[_press(chat_id=999123)]])
+
+    assert hub.log_file(chats[0]).read_text() == ""
+    assert (hub.state / "botapi.111111111.offset").read_text() == "200"
+
+
+async def test_bot_press_without_message_or_with_failing_answer_does_not_stall(hub, chats):
+    from poller import run_bot
+
+    class Failing(FakeBotApi):
+        async def call(self, method, **params):
+            if method == "answerCallbackQuery":
+                raise RuntimeError("query is too old")
+            return await super().call(method, **params)
+
+    orphan = {"update_id": 201, "callback_query": {"id": "5", "from": {"id": 7}, "data": "x"}}
+    api = Failing([[_press(), orphan, _update(update_id=202, msg_id=60)]])
+    with pytest.raises(asyncio.CancelledError):
+        await run_bot(hub, api)
+
+    log = hub.log_file(chats[0]).read_text()
+    assert log.count("--- press") == 1 and "id=60" in log
+    assert (hub.state / "botapi.111111111.offset").read_text() == "202"
+
+
+async def test_typed_text_cannot_fake_a_press(hub, chats):
+    """A person typing the press line gets it fenced into a body like any other text."""
+    await _run(hub, [[_update(text="--- press id=55 chat=alpha 01.01 00:00UTC Bella <button:clip:7:go:ab12cd34> <query:1>")]])
+
+    lines = hub.log_file(chats[0]).read_text().splitlines()
+    assert lines[0].startswith("--- id=1 ")
+    assert all(not l.startswith("--- press") for l in lines)
