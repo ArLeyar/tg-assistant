@@ -9,6 +9,7 @@ from poller import poll_chat, poll_loop, process_outbox, render
 from tests.conftest import NOW, FakeClient, FakeMessage
 
 import json
+import os
 
 
 async def test_reads_oldest_first_not_newest(hub, chats):
@@ -1587,3 +1588,101 @@ async def test_bot_press_ids_stay_distinct_and_names_do_not_stand_for_identity(h
     assert queries[:2] == ["abc", "def"] and len(set(queries)) == 4
     assert all(" " not in q for q in queries)
     assert "<uid:7>" in lines[0] and "<uid:8>" in lines[1]
+
+
+async def test_press_during_an_in_flight_send_waits_for_the_registry(hub, chats):
+    """The poll loop and the outbox run concurrently: a press can arrive before
+    sendMessage has returned the id the buttons live under."""
+    from poller import BotApi, record_press
+
+    client = BotApi("t0ken")
+    release = asyncio.Event()
+
+    async def slow_call(method, **params):
+        if method == "sendMessage":
+            await release.wait()
+            return {"message_id": 55}
+        return {}
+
+    client.call = slow_call
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+
+    sending = asyncio.create_task(process_outbox(hub, client))
+    await asyncio.sleep(0)  # the send is now in flight
+    pressing = asyncio.create_task(record_press(hub, client, {111: chats[0]}, _press()["callback_query"]))
+    await asyncio.sleep(0.05)
+    assert not pressing.done(), "press was judged before the send registered its buttons"
+    release.set()
+    await asyncio.gather(sending, pressing)
+
+    assert "<button:clip:7:go:ab12cd34>" in hub.log_file(chats[0]).read_text()
+
+
+async def test_buttons_registry_survives_a_restart_and_a_failed_rename(hub, chats, tmp_path, monkeypatch):
+    import poller
+
+    client, _ = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    real_replace = os.replace
+    monkeypatch.setattr(poller.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    await process_outbox(hub, client)
+
+    assert (hub.outbox / "1.json.sent_55").exists(), "a storage hiccup must not resend the message"
+    assert await poller.sent_buttons(hub, chats[0], 55), "memory must cover the unsaved registry"
+    assert not (hub.state / "buttons" / "111.55.json").exists()
+
+    monkeypatch.setattr(poller.os, "replace", real_replace)
+    await process_outbox(hub, client)  # the next tick retries the rename, sends nothing
+    assert (hub.state / "buttons" / "111.55.json").exists()
+
+    fresh = poller.Hub(hub.base, chats)  # a restarted process has no memory of the send
+    assert GO in await poller.sent_buttons(fresh, chats[0], 55)
+
+
+async def test_outbox_does_not_send_buttons_it_cannot_record(hub, chats, monkeypatch):
+    import poller
+
+    client, calls = _bot_with_calls()
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+    monkeypatch.setattr(poller, "stage_buttons", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+
+    await process_outbox(hub, client)
+
+    assert calls == [] and (hub.outbox / "1.json").exists(), "the job must stay queued, unsent"
+    assert not hub.buttons_lock.locked()
+
+
+async def test_registry_read_blip_does_not_unverify_a_real_press(hub, chats, monkeypatch):
+    import poller
+
+    _sent(hub, chats)
+    hub.buttons_mem.clear()  # as after a restart: the file is the only source
+    real = poller.Path.read_text
+    fails = {"n": 1}
+
+    def flaky(self, *a, **kw):
+        if self.name == "111.55.json" and fails["n"]:
+            fails["n"] -= 1
+            raise OSError("blip")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(poller.Path, "read_text", flaky)
+    await _run(hub, [[_press()]])
+
+    assert "<button:clip:7:go:ab12cd34>" in hub.log_file(chats[0]).read_text()
+
+
+async def test_failed_send_with_buttons_releases_the_lock(hub, chats):
+    from poller import BotApi
+
+    client = BotApi("t0ken")
+
+    async def boom(method, **params):
+        raise RuntimeError("telegram said no")
+
+    client.call = boom
+    (hub.outbox / "1.json").write_text(json.dumps({"chat": "alpha", "text": "card", "buttons": BUTTONS}))
+
+    await process_outbox(hub, client)
+
+    assert (hub.outbox / "1.json").exists() and not hub.buttons_lock.locked()

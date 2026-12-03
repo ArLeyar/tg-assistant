@@ -306,6 +306,10 @@ class Hub:
         self.retry_after: dict[str, float] = {}  # outbox file -> monotonic time to leave it alone until
         self.logged: set[str] = set()  # already complained about, don't repeat every 5s
         self.last_ok: float = 0.0  # monotonic time of the last successful Telegram response
+        # Inline buttons this process sent: (chat id, message id) -> callback data.
+        self.buttons_mem: dict[tuple[int, int], set[str]] = {}
+        self.buttons_unsaved: dict[tuple[int, int], Path] = {}  # staged file still to be renamed
+        self.buttons_lock = asyncio.Lock()  # a send with buttons vs. verifying a press
 
     def log_once(self, key: str, context: str) -> None:
         """One record per problem, not per tick.
@@ -740,6 +744,7 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
     "Cannot send requests while disconnected". Marking that .failed would silently
     lose a legitimate reply to a customer.
     """
+    flush_buttons(hub)
     for path in sorted(hub.outbox.glob("*.json")):
         try:
             spec = json.loads(path.read_text())
@@ -827,6 +832,14 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
         # Passed only when present: the telethon client has no such parameter, and
         # validation above already refused buttons outside bot mode.
         keyboard = {"buttons": buttons} if buttons else {}
+        if buttons:
+            try:
+                staged = stage_buttons(hub, path.name, buttons)
+            except OSError:
+                # Nothing was sent: the job stays queued and is retried like a send failure.
+                hub.log_once(f"outbox-stuck:{path.name}", f"outbox {path.name}: cannot record its buttons")
+                continue
+            await hub.buttons_lock.acquire()
         try:
             if spec.get("delete_id"):
                 await client.delete_messages(chat.id, [spec["delete_id"]])
@@ -879,9 +892,13 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
                     first = sent[0] if isinstance(sent, list) else sent
                     if sent_id is None:
                         sent_id = first.id
+                if buttons:
+                    remember_buttons(hub, chat, sent_id, buttons, staged)
                 path.rename(path.with_suffix(f".json.sent_{sent_id}"))
             else:
                 sent = await client.send_message(chat.id, text, **reply_and_topic(True), **keyboard)
+                if buttons:
+                    remember_buttons(hub, chat, sent.id, buttons, staged)
                 path.rename(path.with_suffix(f".json.sent_{sent.id}"))
                 sent_id = sent.id
             # Bot API never echoes the bot's own sends back through getUpdates, so
@@ -889,15 +906,7 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             # the skill's duplicate-reply check is blind. Userbot mode skips this:
             # its own echo arrives through polling and would double-log.
             if sent_id is not None and isinstance(client, BotApi):
-                marks = ""
-                if buttons:
-                    marks = f" <buttons:{sum(len(r) for r in buttons)}>"
-                    try:
-                        remember_buttons(hub, chat, sent_id, buttons)
-                    except OSError:
-                        # The message is out and cannot be unsent; its presses will
-                        # read as unverified. Say so instead of failing the job.
-                        hub.log_error(f"buttons of {chat.alias} id={sent_id} not stored: presses will be unverified")
+                marks = f" <buttons:{sum(len(r) for r in buttons)}>" if buttons else ""
                 hub.append_log(chat, f"--- id={sent_id} chat={chat.alias} {_now()}UTC bot [OWN]{marks}\n"
                                      + quote_body(text))
             hub.retry_after.pop(path.name, None)
@@ -920,6 +929,9 @@ async def process_outbox(hub: Hub, client: TelegramClient) -> None:
             # a customer. A hopeless job just sits in the outbox, complains once,
             # and waits to be noticed. That's cheap. A lost message is not.
             hub.log_once(f"outbox-stuck:{path.name}", f"outbox {path.name}: not going out")
+        finally:
+            if buttons and hub.buttons_lock.locked():
+                hub.buttons_lock.release()
 
 
 async def outbox_loop(hub: Hub, client: TelegramClient) -> None:
@@ -1284,31 +1296,78 @@ def _buttons_file(hub: Hub, chat: Chat, message_id: int) -> Path:
     return hub.state / "buttons" / f"{chat.id}.{message_id}.json"
 
 
-def remember_buttons(hub: Hub, chat: Chat, message_id: int, buttons: list[list[dict]]) -> None:
-    """Persist which callback data went out under which message.
+def stage_buttons(hub: Hub, job: str, buttons: list[list[dict]]) -> Path:
+    """Write the callback data of a job to disk BEFORE the send.
 
     Telegram does not promise that the data in a callback_query matches a button on
     the message it names: a modified client can send any string. The press record
-    carries the data only when it is one of the values stored here.
+    carries the data only when this hub sent exactly that data under exactly that
+    message, so the record of what was sent must not be losable. Written first, a
+    full disk fails the job before anything reaches the chat; after the send only a
+    rename is left (remember_buttons).
     """
-    target = _buttons_file(hub, chat, message_id)
-    target.parent.mkdir(exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sorted({b["callback_data"] for row in buttons for b in row})))
-    os.replace(tmp, target)
+    folder = hub.state / "buttons"
+    folder.mkdir(exist_ok=True)
+    staged = folder / f"pending.{job}"
+    with staged.open("w") as f:
+        f.write(json.dumps(sorted({b["callback_data"] for row in buttons for b in row})))
+        f.flush()
+        os.fsync(f.fileno())
+    return staged
 
 
-def sent_buttons(hub: Hub, chat: Chat, message_id: int) -> set[str]:
-    try:
-        return set(json.loads(_buttons_file(hub, chat, message_id).read_text()))
-    except (OSError, ValueError, TypeError):
-        return set()
+def remember_buttons(hub: Hub, chat: Chat, message_id: int, buttons: list[list[dict]],
+                     staged: Path | None = None) -> None:
+    """Bind the sent callback data to the message id Telegram returned.
+
+    Memory first, so presses verify even if the rename below fails; a failed rename
+    is retried on every outbox tick (flush_buttons) instead of resending the message.
+    """
+    hub.buttons_mem[(chat.id, message_id)] = {b["callback_data"] for row in buttons for b in row}
+    hub.buttons_unsaved[(chat.id, message_id)] = staged or stage_buttons(hub, f"{chat.id}.{message_id}", buttons)
+    flush_buttons(hub)
+
+
+def flush_buttons(hub: Hub) -> None:
+    for (chat_id, message_id), staged in list(hub.buttons_unsaved.items()):
+        try:
+            os.replace(staged, hub.state / "buttons" / f"{chat_id}.{message_id}.json")
+        except OSError:
+            hub.log_once(f"buttons-unsaved:{chat_id}.{message_id}",
+                         f"buttons of chat {chat_id} id={message_id} not stored yet, retrying")
+            continue
+        del hub.buttons_unsaved[(chat_id, message_id)]
+        hub.logged.discard(f"buttons-unsaved:{chat_id}.{message_id}")
+
+
+async def sent_buttons(hub: Hub, chat: Chat, message_id: int) -> set[str]:
+    """Callback data this hub sent under that message; empty when it sent none.
+
+    A missing file is an answer (no buttons were sent there). Any other read error is
+    retried briefly: one blip must not turn a legitimate decision into `unverified`.
+    A file that stays unreadable is logged and treated as no buttons, because holding
+    the update offset on it would stop monitoring for every chat.
+    """
+    known = hub.buttons_mem.get((chat.id, message_id))
+    if known is not None:
+        return known
+    for attempt in range(3):
+        try:
+            return set(json.loads(_buttons_file(hub, chat, message_id).read_text()))
+        except FileNotFoundError:
+            return set()
+        except (OSError, ValueError, TypeError):
+            if attempt == 2:
+                hub.log_error(f"buttons of {chat.alias} id={message_id} unreadable: press recorded as unverified")
+            else:
+                await asyncio.sleep(0.2)
+    return set()
 
 
 QUERY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
-def press_line(hub: Hub, chat: Chat, q: dict) -> str | None:
+async def press_line(hub: Hub, chat: Chat, q: dict) -> str | None:
     """Service line for one button press, or None when the update names no message.
 
     Everything here is external data on an UNFENCED line: the name goes through the
@@ -1338,7 +1397,8 @@ def press_line(hub: Hub, chat: Chat, q: dict) -> str | None:
     if who.get("is_bot"):
         marks.append("[BOT]")
     data = q.get("data")
-    ok = isinstance(data, str) and BUTTON_DATA.fullmatch(data) and data in sent_buttons(hub, chat, card)
+    ok = (isinstance(data, str) and BUTTON_DATA.fullmatch(data)
+          and data in await sent_buttons(hub, chat, card))
     marks.append(f"<button:{data if ok else 'unverified'}>")
     # The id is an opaque string by Telegram's contract. Keep it when it is already
     # line-safe; otherwise a digest, so two different ids never collapse into one.
@@ -1360,12 +1420,16 @@ async def record_press(hub: Hub, api: BotApi, by_id: dict, q) -> None:
     few minutes cannot be answered at all).
     """
     chat = line = qid = None
-    try:
-        qid = q.get("id")
-        chat = by_id.get(q["message"]["chat"]["id"])
-        line = press_line(hub, chat, q) if chat else None
-    except Exception:
-        hub.log_error("press: unreadable callback_query")
+    # A send with buttons holds this lock from before the request until what it sent is
+    # registered. Without it a press that arrives while sendMessage is still in flight
+    # would be judged against a registry that does not have its message yet.
+    async with hub.buttons_lock:
+        try:
+            qid = q.get("id")
+            chat = by_id.get(q["message"]["chat"]["id"])
+            line = await press_line(hub, chat, q) if chat else None
+        except Exception:
+            hub.log_error("press: unreadable callback_query")
     if line:
         hub.append_log(chat, line)
     with suppress(Exception):
