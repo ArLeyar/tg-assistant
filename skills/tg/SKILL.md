@@ -1,7 +1,7 @@
 ---
 name: tg
 description: Use when working with monitored Telegram chats from a Claude session: reading what someone wrote, checking what arrived in a chat, subscribing to a chat, replying to someone, or adding a chat to monitoring. Triggers on "/tg", "check the chat", "read the chat", "what did they write", "what is new in the chat", "subscribe to a chat", "watch chat", "reply in chat", "monitor telegram", "add a chat".
-allowed-tools: Bash, Read, Edit, Glob, Grep, Monitor
+allowed-tools: Bash, Read, Edit, Glob, Grep
 user_invocable: true
 ---
 
@@ -23,7 +23,7 @@ monitoring either way. Everything goes through files.
 | What chats exist | `cat ~/projects/tg-assistant/chats.yaml` |
 | Find chat by person's name | `rg -l "<Name>" ~/projects/tg-assistant/var/logs/` |
 | What's new | `tail -50 var/logs/<alias>.log` |
-| Subscribe | `Monitor` on the chat's log — see below |
+| Subscribe | `wait_message.py <alias>` in the background — see below |
 | Reply | atomic write into `var/outbox/` — see below |
 | Is the hub healthy | `launchctl list \| grep tg-hub` + see Health — **`pgrep` alone proves nothing** |
 | What broke | `tail var/errors.log` |
@@ -107,38 +107,43 @@ there; the surrounding text is mostly emotion.
 
 ## Subscribing
 
-Subscribing to a chat means putting `Monitor` on its log. **One chat, one session** —
-see Knowing what you already handled.
+Subscribing to a chat means waiting for its next message with `wait_message.py`, run as a
+**background command**. It exits when somebody writes, and that exit wakes the session: a
+quiet chat costs nothing. **One chat, one session** — see Knowing what you already handled.
 
 ```
-Monitor(command="tail -f -q -n 0 ~/projects/tg-assistant/var/logs/acme.log | awk '/^--- /{skip=($0 ~ /\\[OWN\\]/)} !skip{print; fflush()}'",
-        persistent=true, timeout_ms=3600000)
+Bash(command="python3 ~/projects/tg-assistant/wait_message.py acme",
+     run_in_background=true)
 ```
 
-Several chats: swap the filename for `var/logs/*.log`.
+Several chats: list the aliases, `wait_message.py acme support`.
 
-Every piece earns its place — drop one and the monitor misbehaves:
+When it exits, read its output. The last line is always `next: python3 … acme@70431`, the
+command for the next wait: the number is a position in the log, so whatever arrives in between
+is reported by that next wait.
 
-- `-n 0` — without it `tail` replays the whole log and wakes you on history.
-- `-q` — with multiple files `tail` prints `==> filename <==` headers on every switch,
-  which fire as events by themselves. Each line carries `chat=<alias>`, so nothing is lost.
-- **the `awk`** — drops `[OWN]` records so your own sends do not wake you. Echoes of
-  everything sent from this account come back through the poller; without this you burn
-  a turn per reply just to conclude "that was me".
-  - `grep -v '\[OWN\]'` does **not** work: a log record is multi-line, so dropping the
-    header still lets its `| ` body lines through. The filter needs state — hence awk.
-  - `fflush()` is mandatory: awk buffers in a pipe and events would sit unseen.
-  - This hides `[OWN]` from the *wake-up stream only*. The lines stay in the file, so
-    when a real message wakes you, you still see that the owner already answered and will not
-    reply twice.
+- **Exit 0, somebody wrote.** Start the `next:` command in the background first, then deal
+  with the messages. A `--- press` record (an inline button, bot mode) counts as a message.
+- **Exit 3, the poller has not been running for 10 minutes.** Silence there would mean "not
+  listening", not "no messages". Go to Health first, start the `next:` command after that.
 
-The glob is expanded once, so a chat added *later* is not covered — re-arm the Monitor
-after adding one. (The poller creates every configured log at startup, so the glob
-never misses an existing chat.)
+What it does for you:
 
-**Do not put a cron prompt on "check the chat".** Every tick costs a full model turn
-over the whole context, even when the chat is empty. Monitor only fires on a real
-message.
+- `[OWN]` records never wake you, so your own replies do not cost a turn. They are still
+  printed next to a real message as context, not as work: you see that the owner already answered and
+  will not reply twice.
+- It waits 20 more seconds after the first message, because people send several in a row.
+
+To read the log first and wait after, take the position BEFORE reading (`wc -c < var/logs/acme.log`)
+and pass it as `acme@<bytes>`: a position taken after reading skips what arrived meanwhile.
+
+**Do not use `Monitor` for a chat.** It expires every 30 minutes, and each expiry is a full
+model turn over the whole context just to re-arm it. The same goes for a cron prompt "check
+the chat".
+
+The wait ends with the session: a new session starts its own. In a session you work in there
+is no time limit on background commands; an unattended one (`claude -p`, cloud, SDK) stops
+them after 30 minutes by default, 2 hours at most with `timeout`: start the wait again then.
 
 Latency in userbot mode is *at least* the 60s poll period: the poller walks chats
 sequentially and a voice message can hold it for up to 300s while transcribing. Bot
@@ -299,7 +304,7 @@ Then edit `chats.yaml`:
    - Optional `transcribe_prompt`: domain vocabulary noticeably fixes transcription of
      technical terms.
 2. Restart: `pkill -f poller.py` (launchd revives it with the new config)
-3. Re-arm your Monitor — an existing glob does not cover the new log
+3. Start a wait for the new chat (see Subscribing)
 4. **Userbot: the first tick only writes the cursor.** Messages arrive from the second
    tick on (up to 60s). Empty log right after adding is expected, not a failure.
 

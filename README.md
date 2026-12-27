@@ -3,7 +3,7 @@
 A local Telegram monitoring hub for AI agents. One background process (the **poller**)
 talks to Telegram and turns your chats into plain files: one append-only log per chat,
 plus a file-based **outbox** for sending replies. An AI agent (Claude Code or similar)
-subscribes to a chat by tailing its log, and replies by dropping a JSON file into the
+subscribes to a chat by waiting for its next message (`wait_message.py`), and replies by dropping a JSON file into the
 outbox. No server, runs on your Mac.
 
 Two modes:
@@ -31,13 +31,16 @@ Telegram  ──►  poller (one process, owns the connection)
                  │  reads   var/outbox/*.json         (send / reply / edit / files)
                  ▼
               AI agent session
-                 tails a log to get woken on new messages
+                 runs wait_message.py in the background: it exits on a new message
                  writes an outbox job to reply
 ```
 
 - **Reading**: each chat has `var/logs/<alias>.log`. Voice messages are transcribed and
   video is split into frames plus an audio transcript, so the log carries content, not
   just a file path.
+- **Waiting**: `python3 wait_message.py <alias>` blocks until somebody writes, prints the new
+  records and the command for the next wait, and exits. An agent session runs it as a
+  background command and is woken by the exit, so a quiet chat costs no model turns.
 - **Replying**: write `{"chat": "<alias>", "text": "...", "reply_to": <id>}` into
   `var/outbox/`. The poller sends it (as the bot in bot mode, as you in userbot mode)
   and marks the file delivered.
