@@ -118,24 +118,32 @@ Bash(command="python3 ~/projects/tg-assistant/wait_message.py acme",
 
 Several chats: list the aliases, `wait_message.py acme support`.
 
-When it exits, read its output: the new records, then a line `next: python3 … acme@1018`.
+When it exits, read its output. The last line is always `next: python3 … acme@70431`, the
+command for the next wait: the number is a position in the log, so whatever arrives in between
+is reported by that next wait.
 
-1. **Start that `next:` command in the background first**, then deal with the messages. It
-   carries the log position, so whatever arrives in between is reported by the next wait.
-2. To pick up a conversation from a known place, pass the position yourself: `acme@<line>`,
-   where the line count is `wc -l < var/logs/acme.log` at the moment you last read it.
+- **Exit 0, somebody wrote.** Start the `next:` command in the background first, then deal
+  with the messages. A `--- press` record (an inline button, bot mode) counts as a message.
+- **Exit 3, the poller has not been running for 10 minutes.** Silence there would mean "not
+  listening", not "no messages". Go to Health first, start the `next:` command after that.
 
 What it does for you:
 
 - `[OWN]` records never wake you, so your own replies do not cost a turn. They are still
-  printed next to a real message: you see that the owner already answered and will not reply twice.
+  printed next to a real message as context, not as work: you see that the owner already answered and
+  will not reply twice.
 - It waits 20 more seconds after the first message, because people send several in a row.
-- Exit code 3 means the poller has not been running for 10 minutes: silence there would mean
-  "not listening", not "no messages". Go to Health, then start the wait again.
+
+To read the log first and wait after, take the position BEFORE reading (`wc -c < var/logs/acme.log`)
+and pass it as `acme@<bytes>`: a position taken after reading skips what arrived meanwhile.
 
 **Do not use `Monitor` for a chat.** It expires every 30 minutes, and each expiry is a full
 model turn over the whole context just to re-arm it. The same goes for a cron prompt "check
-the chat". The wait ends with the session: a new session starts its own.
+the chat".
+
+The wait ends with the session: a new session starts its own. In a session you work in there
+is no time limit on background commands; an unattended one (`claude -p`, cloud, SDK) stops
+them after 30 minutes by default, 2 hours at most with `timeout`: start the wait again then.
 
 Latency in userbot mode is *at least* the 60s poll period: the poller walks chats
 sequentially and a voice message can hold it for up to 300s while transcribing. Bot
